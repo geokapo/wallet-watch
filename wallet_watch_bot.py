@@ -1138,24 +1138,48 @@ class Bot:
             chains = [""] if self.db.setting("one_call") == "1" else MY_CHAINS
             now, pairs = int(time.time()), [(w, c) for w in mine for c in chains]
             hot = [(w, c) for w, c in pairs if self.db.q("SELECT 1 FROM trades WHERE id LIKE ? AND (?='' OR chain=?) AND ts>? LIMIT 1",
-                                                         (w + "|%", c, c, now - 14 * 86400))]
-            fast, slow = max(60, len(hot) * 24), max(600, (len(pairs) - len(hot)) * 60)
+                                                         (w + "|%", c, c, now - 14 * 86400)) or self.db.q("SELECT 1 FROM offers WHERE wallet=? AND live=1 AND (?='' OR chain=?)", (w, c, c))]
+            fast, slow = max(60, len(hot) * 24), 90 if len(pairs) <= 8 else max(600, (len(pairs) - len(hot)) * 60)
             for w, c in pairs:
-                key = f"mine|{w}|{c}"
+                key = f"moves|{w}|{c}"
                 last = int(self.db.setting(key, 0))
                 if now - last < (20 if now_please and (w, c) in hot else fast if (w, c) in hot else slow):
                     continue
                 try:
                     evs, _ = self.sea.events(f"/events/accounts/{w}", ([("chain", c)] if c else []) + [
-                        ("event_type", "sale"), ("after", (last or now - 86400) - OVERLAP), ("limit", 200)], pages=3)
+                        ("event_type", "sale"), ("event_type", "transfer"), ("after", (last or now - 86400) - OVERLAP), ("limit", 200)], pages=3)
                 except ApiError as e:
                     if e.status not in (400, 404):
                         raise
                     evs = []
                 for ev in sorted(evs, key=lambda e: e.get("event_timestamp") or 0):
-                    if not self.my_move(ev, w, ev.get("chain") or c or "ethereum"):
+                    chain = ev.get("chain") or c or "ethereum"
+                    if ev.get("event_type") == "transfer":
+                        ev = self.sale_behind(ev, w, chain, mine)
+                    if ev and not self.my_move(ev, w, chain):
                         return
                 self.db.set(key, now)
+
+    def sale_behind(self, ev, w, chain, mine):
+        """OpenSea leaves some buys out of the wallet's sales and shows only the transfer. The sale is there on the NFT itself."""
+        nft, tx = ev.get("nft") or {}, ev.get("transaction") or ""
+        src, dst = (ev.get("from_address") or "").lower(), (ev.get("to_address") or "").lower()
+        contract, item = (nft.get("contract") or "").lower(), nft.get("identifier")
+        if not isinstance(tx, str) or not tx or not contract or item is None or ZERO in (src, dst) or (src in mine and dst in mine):
+            return None
+        key = f"moved|{w}|{tx}|{contract}/{item}"
+        if self.db.setting(key) or self.db.q("SELECT 1 FROM trades WHERE id LIKE ? LIMIT 1", (f"{w}|%|{tx}|{contract}/{item}|%",)):
+            return None
+        try:
+            sales = self.sea.get(f"/events/chain/{chain}/contract/{contract}/nfts/{item}", [("event_type", "sale"), ("limit", 10)]).get("asset_events") or []
+        except ApiError as e:
+            if e.status not in (400, 404):
+                raise
+            sales = []
+        hit = next((x for x in sales if x.get("transaction") == tx and w in ((x.get("buyer") or "").lower(), (x.get("seller") or "").lower())), None)
+        if not hit and time.time() - int(ev.get("event_timestamp") or 0) > 900:     # a gift or a plain transfer, not checked again
+            self.db.set(key, 1)
+        return {**hit, "nft": {**nft, **{k: v for k, v in (hit.get("nft") or {}).items() if v}}} if hit else None
 
     def my_move(self, ev, w, chain):
         e = parse(ev, w, chain, self.prices)
