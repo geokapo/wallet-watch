@@ -1,0 +1,57 @@
+![Wallet Watch: an old Raspberry Pi that tells me what NFT traders are buying](docs/banner.jpg)
+
+# Wallet Watch
+
+A Telegram bot that watches NFT traders on OpenSea and tells you what they buy and sell, in plain words. It runs all day on an old Raspberry Pi.
+
+## What it does
+
+- Messages you when a trader you follow buys, sells, lists or mints
+- Tells you when several of them buy the same collection
+- Reads your own public NFTs and warns you when a trader sells something you hold
+- Saves each verdict with the price, then checks after 1, 3 and 7 days if it was right
+- Buttons instead of commands, in English or Greek
+
+It only reads public data. It has no private keys and cannot buy, sell or move anything.
+
+<img src="docs/messages.jpg" width="320" alt="Example of the bot's messages">
+
+## What you need
+
+- A Raspberry Pi, or any Debian or Ubuntu machine that stays on
+- A Telegram bot token from [@BotFather](https://t.me/BotFather)
+- An [OpenSea API key](https://docs.opensea.io/reference/api-keys)
+
+## Install
+
+On the Pi, run these three lines:
+
+```
+git clone https://github.com/geokapo/wallet-watch.git
+cd wallet-watch
+bash setup.sh
+```
+
+It asks for your keys, checks the connection and starts the bot. It starts again by itself after a reboot.
+
+Your keys stay in a file called `.env` on your own machine. Never upload that file.
+
+## Settings
+
+Most things have a button in the bot. The rest are in `.env`:
+
+| Name | What it is |
+|---|---|
+| `TRADERS` | Who to follow on the first run, comma separated |
+| `MY_PROFILE` | Your OpenSea name or address |
+| `BUDGET_USD` | Highest price it suggests |
+| `CHAINS` | Which OpenSea chains to watch |
+| `BOT_LANG` | `en` or `el` |
+
+After a change, run `sudo systemctl restart wallet-watch`. For new keys, run `bash setup.sh reset`.
+
+## Good to know
+
+The verdicts come from fixed rules, not predictions. Other people's trades are not financial advice, and you can lose money on NFTs.
+
+Built by [Tzo (@tzogirl)](https://x.com/tzogirl) with Claude. MIT license. Not affiliated with OpenSea, Telegram or Raspberry Pi.

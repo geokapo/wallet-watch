@@ -1,0 +1,1507 @@
+#!/usr/bin/env python3
+"""Wallet Watch Bot: Telegram alerts for the NFTs and tokens of public wallets on OpenSea.
+
+Read only. It holds no private keys and cannot make any transaction.
+"""
+import html
+import logging
+import os
+import re
+import sqlite3
+import statistics
+import sys
+import threading
+import time
+from collections import defaultdict, deque
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import requests
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+API = "https://api.opensea.io/api/v2"
+ADDR = re.compile(r"^0x[0-9a-f]{40}$")
+ZERO = "0x" + "0" * 40
+log = logging.getLogger("watch")
+LANG = ["en"]
+
+
+def T(el, en):
+    """The same message in the chosen language."""
+    return en if LANG[0] == "en" else el
+
+
+# (command, Greek, English). Buttons simply send their own text.
+MAIN = [[("/advice", "🔥 Τι αγοράζουν τώρα", "🔥 What they buy now"), ("/me", "🙋 Τα δικά μου", "🙋 My NFTs")],
+        [("/list", "👥 Ποιους βλέπω", "👥 Who I follow"), ("/notes", "📝 Πήγε καλά;", "📝 Track record")],
+        [("/explain", "❓ Τι σημαίνουν", "❓ What it means"), ("/settings", "⚙️ Ρυθμίσεις", "⚙️ Settings")]]
+SETTINGS = [[("/add", "➕ Πρόσθεσε trader", "➕ Add trader"), ("/remove", "➖ Βγάλε trader", "➖ Remove trader")],
+            [("/find", "🔎 Βρες νέους traders", "🔎 Find traders"), ("/budget", "👛 Όριο χρημάτων", "👛 My budget")],
+            [("/sound all", "🔔 Ήχος σε όλα", "🔔 Sound on all"), ("/sound signals", "🔕 Ήχος στα δυνατά", "🔕 Sound on strong")],
+            [("/pause 3", "⏸ Παύση 3 ώρες", "⏸ Pause 3 hours"), ("/resume", "▶️ Συνέχισε", "▶️ Resume")],
+            [("/status", "🩺 Δουλεύει;", "🩺 Is it working?"), ("/lang", "🌐 English", "🌐 Ελληνικά")],
+            [("/menu", "⬅️ Πίσω", "⬅️ Back")]]
+BUTTONS = {t: b[0] for page in (MAIN, SETTINGS) for row in page for b in row for t in b[1:]}
+
+
+def load_env(path=os.path.join(HERE, ".env")):
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep and not key.startswith("#"):
+                    os.environ.setdefault(key.strip(), value.strip())
+
+
+load_env()
+CHAINS = os.getenv("CHAINS", "ethereum,robinhood,ink,base,ape_chain,megaeth").replace(" ", "").split(",")
+POLL = max(60, int(os.getenv("POLL_SECONDS", "300")))
+MAX_PER_HOUR = int(os.getenv("MAX_REQUESTS_PER_HOUR", "400"))
+GAP = float(os.getenv("SECONDS_BETWEEN_CALLS", "5"))    # slow and steady, the limit may be shared with your other bots
+WINDOW = 72 * 3600      # window for the "loading up" signal
+OVERLAP = 1800          # look 30 min back again, for events that arrive late
+SWEEP = 3
+STALE = 24 * 3600       # older moves (e.g. the Pi was off) are stored without an alert
+SETTLE = 600            # transfers wait 10 min, they may be part of a sale
+MIN_SWAP = float(os.getenv("MIN_SWAP_USD", "20"))
+# Traders to follow on the first run, comma separated (OpenSea names or 0x addresses). Later: the "Add trader" button.
+SEED = [(n.strip(), None) for n in os.getenv("TRADERS", "").split(",") if n.strip()]
+OWNER = os.getenv("OWNER_NAME", "") or "friend"
+ME = os.getenv("MY_PROFILE", "")    # your own OpenSea profile, so it knows what you hold
+DIGEST_HOUR = 19
+MY_CHAINS = CHAINS + [c for c in ("monad",) if c not in CHAINS]   # your own NFTs are also read here
+MOVE = .30              # how much the price of something you hold must move
+
+STABLE = {"USDC", "USDG", "USDT", "USDC.E", "USDT0", "DAI"}
+COINS = {"ETH": "ethereum", "WETH": "ethereum", "APE": "apecoin", "WAPE": "apecoin",
+         "MON": "monad", "WMON": "monad", "HYPE": "hyperliquid", "WHYPE": "hyperliquid",
+         "BNB": "binancecoin", "WBNB": "binancecoin", "POL": "polygon-ecosystem-token",
+         "WPOL": "polygon-ecosystem-token"}
+
+
+class ApiError(Exception):
+    def __init__(self, status, msg):
+        super().__init__(msg)
+        self.status = status
+
+
+class OpenSea:
+    def __init__(self, key):
+        self.s = requests.Session()
+        self.s.headers.update({"x-api-key": key, "accept": "application/json"})
+        self.lock = threading.Lock()
+        self.calls = deque()
+        self.calm, self.hold = False, 0     # calm: polling in progress, hold: back off until
+
+    def background(self):
+        return self.calm and threading.current_thread() is threading.main_thread()
+
+    def make_way(self, r):
+        """If the shared limit is running low, polling steps back for a while."""
+        now, wait = time.time(), 0
+        if r.status_code == 429:
+            wait = 600
+        else:
+            try:
+                if int(r.headers["X-RateLimit-Remaining"]) < int(r.headers["X-RateLimit-Limit"]) / 2:
+                    wait = 60
+            except (KeyError, ValueError):
+                pass
+        if wait:
+            self.hold = max(self.hold, now + wait)
+
+    def _throttle(self):
+        while True:
+            with self.lock:
+                now = time.time()
+                while self.calls and self.calls[0] < now - 3600:
+                    self.calls.popleft()
+                # Polling leaves 50 calls free, so your commands answer right away.
+                room = MAX_PER_HOUR - (50 if threading.current_thread() is threading.main_thread() and MAX_PER_HOUR > 100 else 0)
+                gap = GAP if self.background() else 0.5
+                if self.background() and now < self.hold:
+                    wait = self.hold - now
+                elif len(self.calls) >= room:
+                    wait = self.calls[len(self.calls) - room] + 3600 - now
+                elif self.calls and now - self.calls[-1] < gap:
+                    wait = self.calls[-1] + gap - now
+                else:
+                    self.calls.append(now)
+                    return
+            time.sleep(max(0.05, min(wait, 30)))
+
+    def get(self, path, params=None):
+        last = None
+        for attempt in range(4):
+            self._throttle()
+            try:
+                r = self.s.get(API + path, params=params, timeout=25)
+            except requests.RequestException as e:
+                last = ApiError(0, T("δίκτυο: ", "network: ") + type(e).__name__)
+                time.sleep(2 ** attempt)
+                continue
+            self.make_way(r)
+            if r.status_code == 200:
+                return r.json()
+            last = ApiError(r.status_code, f"OpenSea {r.status_code}")
+            if r.status_code != 429 and r.status_code < 500:
+                break
+            if self.background() and r.status_code == 429:
+                continue            # waits for hold, does not hit again
+            try:
+                pause = float(r.headers.get("Retry-After", ""))
+            except ValueError:
+                pause = 3 * 2 ** attempt
+            time.sleep(min(pause, 60))
+        raise last
+
+    def resolve(self, name):
+        d = self.get("/accounts/resolve/" + requests.utils.quote(name, safe=""))
+        return (d.get("address") or "").lower(), d.get("username") or d.get("ens_name")
+
+    def events(self, path, params, pages):
+        out, cursor = [], None
+        for _ in range(pages):
+            q = list(params) + ([("next", cursor)] if cursor else [])
+            d = self.get(path, q)
+            out += d.get("asset_events") or []
+            cursor = d.get("next")
+            if not cursor:
+                return out, False
+        return out, True
+
+    def swaps(self, wallet):
+        return self.get(f"/account/{wallet}/token-activity", [("type", "swap"), ("limit", 50)]).get("activities") or []
+
+    def x_handle(self, name):
+        """The X handle on their own profile, or None."""
+        d = self.get("/accounts/" + requests.utils.quote(name, safe=""))
+        for a in d.get("social_media_accounts") or []:
+            h = (a.get("username") or "").lstrip("@")
+            if (a.get("platform") or "").lower() in ("twitter", "x") and re.fullmatch(r"\w{1,15}", h):
+                return h
+        return None
+
+    def symbol(self, chain, address):
+        return self.get(f"/chain/{chain}/token/{address}").get("symbol")
+
+    def collection(self, slug):
+        return self.get(f"/collections/{slug}")
+
+    def stats(self, slug):
+        """floor, currency, 24h sales (None if not given)"""
+        d = self.get(f"/collections/{slug}/stats")
+        t = d.get("total") or {}
+        day = [i.get("sales") for i in d.get("intervals") or [] if i.get("interval") == "one_day"]
+        return float(t.get("floor_price") or 0), t.get("floor_price_symbol") or "", day[0] if day else None
+
+    def linked(self, name):
+        """All public wallets of the same profile (0x only)."""
+        d = self.get("/accounts/" + requests.utils.quote(name, safe=""), [("include", "wallets")])
+        got = [(w.get("address") if isinstance(w, dict) else w) or "" for w in d.get("wallets") or []]
+        return [w.lower() for w in got if ADDR.match(w.lower())]
+
+    def holdings(self, chain, wallet):
+        """{collection: how many}"""
+        out, params = defaultdict(int), [("limit", 200)]
+        for _ in range(5):
+            d = self.get(f"/chain/{chain}/account/{wallet}/nfts", params)
+            for n in d.get("nfts") or []:
+                out[n.get("collection")] += 1
+            if not d.get("next"):
+                break
+            params = [("limit", 200), ("next", d["next"])]
+        return out
+
+
+class Prices:
+    """USD prices from CoinGecko, no key. Unknown token = None, never a guess."""
+
+    def __init__(self):
+        self.data, self.at = {}, 0
+
+    def usd(self, amount, symbol):
+        sym = (symbol or "").upper()
+        if amount is None:
+            return None
+        if sym in STABLE:
+            return amount
+        if sym not in COINS:
+            return None
+        if time.time() - self.at > 600:
+            self.at = time.time()
+            try:
+                r = requests.get("https://api.coingecko.com/api/v3/simple/price", timeout=15,
+                                 params={"ids": ",".join(sorted(set(COINS.values()))), "vs_currencies": "usd"})
+                r.raise_for_status()
+                self.data = {k: v["usd"] for k, v in r.json().items() if "usd" in v}
+            except (requests.RequestException, ValueError) as e:
+                self.at = time.time() - 540      # again in a minute
+                log.warning("CoinGecko: %s", type(e).__name__)
+        p = self.data.get(COINS[sym])
+        return amount * p if p else None
+
+
+class Telegram:
+    def __init__(self, token, chat):
+        self.base, self.chat = f"https://api.telegram.org/bot{token}/", str(chat)
+
+    def call(self, method, timeout=20, **data):
+        # The URL holds the token, so the error text is never logged.
+        for attempt in range(3):
+            try:
+                r = requests.post(self.base + method, json=data, timeout=timeout)
+                body = r.json()
+            except (requests.RequestException, ValueError) as e:
+                log.warning("Telegram %s: %s", method, type(e).__name__)
+                time.sleep(2 ** attempt)
+                continue
+            if body.get("ok"):
+                return body["result"]
+            log.warning("Telegram %s: %s", method, body.get("description"))
+            if r.status_code == 429:
+                time.sleep(min(60, body.get("parameters", {}).get("retry_after", 5)))
+            elif r.status_code < 500:
+                return False        # rejected, no point in retrying
+        return None
+
+    def send(self, text, silent=False, kb=None):
+        if len(text) > 4000:        # cut at a line break, so no link is left half
+            text = text[:4000].rsplit("\n", 1)[0]
+        data = dict(chat_id=self.chat, disable_notification=silent, link_preview_options={"is_disabled": True})
+        if kb:
+            data["reply_markup"] = kb
+        got = self.call("sendMessage", text=text, parse_mode="HTML", **data)
+        if got is False:            # formatting broke: plain text is better than nothing
+            got = self.call("sendMessage", text=html.unescape(re.sub(r"<[^>]+>", "", text)), **data)
+        return bool(got)
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.lock = threading.RLock()
+        self.db.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS wallets(address TEXT PRIMARY KEY, label TEXT);
+        CREATE TABLE IF NOT EXISTS cursors(address TEXT, chain TEXT, ts INTEGER, PRIMARY KEY(address, chain));
+        CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, address TEXT, kind TEXT, chain TEXT, slug TEXT,
+            token TEXT, name TEXT, qty INTEGER, amount REAL, symbol TEXT, usd REAL, ts INTEGER, tx TEXT);
+        CREATE INDEX IF NOT EXISTS ix ON events(address, slug, ts);
+        CREATE TABLE IF NOT EXISTS sweeps(address TEXT, chain TEXT, slug TEXT, ts INTEGER,
+            PRIMARY KEY(address, chain, slug));
+        CREATE TABLE IF NOT EXISTS agreed(k TEXT PRIMARY KEY, n INTEGER, ts INTEGER);
+        CREATE TABLE IF NOT EXISTS swaps(id TEXT PRIMARY KEY, address TEXT);
+        CREATE TABLE IF NOT EXISTS mine(slug TEXT PRIMARY KEY, n INTEGER);
+        CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, ts INTEGER, chain TEXT, slug TEXT, address TEXT,
+            label TEXT, icon TEXT, floor REAL, fee REAL, d1 REAL, d3 REAL, d7 REAL);
+        CREATE TABLE IF NOT EXISTS trades(id TEXT PRIMARY KEY, ts INTEGER, chain TEXT, slug TEXT, token TEXT,
+            side TEXT, usd REAL, note INTEGER);
+        CREATE TABLE IF NOT EXISTS floors(slug TEXT PRIMARY KEY, usd REAL, ts INTEGER);
+        CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+        """)
+        have = {c[1] for c in self.db.execute("PRAGMA table_info(wallets)")}
+        for col in ("grp", "x", "main"):
+            if col not in have:
+                self.db.execute(f"ALTER TABLE wallets ADD COLUMN {col} TEXT")
+        self.db.commit()
+
+    def q(self, sql, args=()):
+        with self.lock, self.db:
+            return self.db.execute(sql, args).fetchall()
+
+    def setting(self, k, default=None):
+        r = self.q("SELECT v FROM settings WHERE k=?", (k,))
+        return r[0][0] if r else default
+
+    def set(self, k, v):
+        self.q("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, str(v)))
+
+    def save(self, events):
+        with self.lock, self.db:
+            self.db.executemany("INSERT OR IGNORE INTO events VALUES(:id,:address,:kind,:chain,:slug,:token,"
+                                ":name,:qty,:amount,:symbol,:usd,:ts,:tx)", events)
+
+
+def payment(ev):
+    p = ev.get("payment") or {}
+    try:
+        return int(p["quantity"]) / 10 ** int(p.get("decimals", 18)), p.get("symbol") or ""
+    except (KeyError, TypeError, ValueError):
+        return None, ""
+
+
+def parse(ev, wallet, chain, prices):
+    """OpenSea event -> our record, or None if not relevant."""
+    nft = ev.get("nft") or ev.get("asset") or {}
+    kind = ev.get("event_type")
+    if kind == "order":
+        kind = ev.get("order_type")
+    slug = nft.get("collection")
+    if not slug:
+        return None
+    if kind == "sale":
+        buyer, seller = (ev.get("buyer") or "").lower(), (ev.get("seller") or "").lower()
+        if buyer == seller or wallet not in (buyer, seller):
+            return None
+        side = "buy" if buyer == wallet else "sell"
+    elif kind == "mint" or (kind == "transfer" and (ev.get("from_address") or "").lower() == ZERO):
+        if (ev.get("to_address") or wallet).lower() != wallet:
+            return None
+        side = "mint"
+    elif kind == "transfer":
+        # Only what they send themselves. Incoming is mostly spam airdrops.
+        to = (ev.get("to_address") or "").lower()
+        if (ev.get("from_address") or "").lower() != wallet or to in ("", wallet, ZERO):
+            return None
+        side = "send"
+    elif kind == "listing":
+        if (ev.get("maker") or "").lower() != wallet or not nft.get("identifier"):
+            return None
+        side = "list"
+    else:
+        return None
+    amount, symbol = payment(ev)
+    tx = ev.get("transaction") or ""
+    if isinstance(tx, dict):
+        tx = tx.get("hash") or tx.get("transaction_hash") or ""
+    token = f"{(nft.get('contract') or '').lower()}/{nft.get('identifier')}"
+    return {"id": "|".join([wallet, side, chain, tx, token, ev.get("order_hash") or ""]),
+            "address": wallet, "kind": side, "chain": chain, "slug": slug, "token": token,
+            "name": nft.get("name") or f"#{nft.get('identifier')}", "qty": int(ev.get("quantity") or 1),
+            "amount": amount, "symbol": symbol, "usd": prices.usd(amount, symbol),
+            "ts": int(ev.get("event_timestamp") or 0), "tx": tx,
+            "to": (ev.get("to_address") or "").lower()}
+
+
+def ago(ts):
+    m = max(0, int((time.time() - ts) / 60))
+    return T(f"πριν {m} λεπτά", f"{m} min ago") if m < 90 else T(f"πριν {m / 60:.0f} ώρες", f"{m / 60:.0f} hours ago")
+
+
+def money(usd):
+    return "?" if usd is None else (f"${usd:,.0f}" if abs(usd) >= 100 else f"${usd:,.2f}")
+
+
+def esc(x):
+    return html.escape(str(x))
+
+
+def coll_link(slug):
+    return f'<a href="https://opensea.io/collection/{esc(slug)}">{esc(slug)}</a>'
+
+
+def match_flips(events, wallet, prices):
+    """Buy then sell of the same NFT by the same wallet. Counts losses too."""
+    held, flips = {}, []
+    for ev in sorted(events, key=lambda e: e.get("event_timestamp") or 0):
+        nft, usd = ev.get("nft") or {}, prices.usd(*payment(ev))
+        buyer, seller = (ev.get("buyer") or "").lower(), (ev.get("seller") or "").lower()
+        if usd is None or buyer == seller or int(ev.get("quantity") or 1) != 1:
+            continue
+        token = (ev.get("chain"), nft.get("contract"), nft.get("identifier"))
+        if buyer == wallet:
+            held[token] = usd
+        elif seller == wallet and token in held:
+            flips.append((held.pop(token), usd))
+    return flips, len(held)
+
+
+def find_flippers(events, prices, budget, min_flips=3):
+    """Finds wallets that bought AND sold the same NFT within the sales sample."""
+    held, flips, bought = {}, defaultdict(list), defaultdict(int)
+    for ev in sorted(events, key=lambda e: e.get("event_timestamp") or 0):
+        nft, qty = ev.get("nft") or {}, int(ev.get("quantity") or 1)
+        buyer, seller = (ev.get("buyer") or "").lower(), (ev.get("seller") or "").lower()
+        usd = prices.usd(*payment(ev))
+        if usd is None or qty != 1 or not buyer or buyer == seller:
+            continue
+        token = (ev.get("chain"), nft.get("contract"), nft.get("identifier"))
+        prev = held.pop((seller, token), None)
+        # Sold back to whoever sold it to them looks like wash trading: not counted.
+        if prev and prev[1] != buyer:
+            flips[seller].append((prev[0], usd))
+        held[(buyer, token)] = (usd, seller)
+        bought[buyer] += 1
+    rows = []
+    for w, fl in flips.items():
+        med = statistics.median(b for b, _ in fl)
+        profit = sum(s - b for b, s in fl)
+        if len(fl) >= min_flips and med <= budget and profit > 0:
+            rows.append({"address": w, "flips": len(fl), "wins": sum(s > b for b, s in fl),
+                         "profit": profit, "median": med, "open": bought[w] - len(fl)})
+    return sorted(rows, key=lambda r: -r["profit"])
+
+
+class Bot:
+    def __init__(self, sea, tg, store, prices):
+        self.sea, self.tg, self.db, self.prices = sea, tg, store, prices
+        self.fails, self.warned, self.last_ok, self.errors, self.symbols = 0, False, 0, [], {}
+        self.icon = ""      # last verdict, for the journal
+        self.page, self.waiting = MAIN, None
+        LANG[0] = store.setting("lang", os.getenv("BOT_LANG", "en"))
+        self.off, self.told = {}, set()     # (wallet, chain) OpenSea rejects, and what we already reported
+
+    @property
+    def budget(self):
+        return float(self.db.setting("budget", os.getenv("BUDGET_USD", "25")))
+
+    def wallets(self):
+        return self.db.q("SELECT address, label FROM wallets ORDER BY rowid")
+
+    # ---------- polling ----------
+    def poll_one(self, wallet, label, chain):
+        now = int(time.time())
+        row = self.db.q("SELECT ts FROM cursors WHERE address=? AND chain=?", (wallet, chain))
+        first = not row
+        after = now - WINDOW if first else row[0][0] - OVERLAP
+        raw, cut = self.sea.events(f"/events/accounts/{wallet}", [
+            ("chain", chain), ("event_type", "sale"), ("event_type", "mint"),
+            ("event_type", "transfer"), ("event_type", "listing"),
+            ("after", after), ("limit", 200)], pages=5)
+        if cut:
+            log.warning("%s/%s: too many events, some were not read", label, chain)
+        fresh = {}
+        def tx_token(e):
+            return e["tx"], e["token"]
+        sold = set()
+        for ev in raw:
+            e = parse(ev, wallet, chain, self.prices)
+            if e and not self.db.q("SELECT 1 FROM events WHERE id=?", (e["id"],)):
+                fresh[e["id"]] = e
+            if e and e["kind"] == "sell":
+                sold.add(tx_token(e))
+        # A transfer that belongs to a sale is not a move of its own. Very fresh ones are checked again soon.
+        fresh = {k: e for k, e in fresh.items() if e["kind"] != "send"
+                 or (tx_token(e) not in sold and (first or e["ts"] < now - SETTLE))}
+        if first:       # history goes in silently, or dozens of old alerts would fire
+            self.db.save(list(fresh.values()))
+        else:
+            groups, hush, listed = defaultdict(list), [], set()
+            family = {a for (a,) in self.db.q("SELECT address FROM wallets WHERE COALESCE(grp, address)="
+                                              "(SELECT COALESCE(grp, address) FROM wallets WHERE address=?)", (wallet,))}
+            for e in sorted(fresh.values(), key=lambda e: e["ts"]):
+                again = e["kind"] == "list" and (e["token"] in listed or self.db.q(
+                    "SELECT 1 FROM events WHERE address=? AND chain=? AND token=? AND kind='list' AND ts>?",
+                    (wallet, chain, e["token"], now - WINDOW)))
+                if e["kind"] == "list":
+                    listed.add(e["token"])
+                # No alert: old, second listing of the same NFT, transfer to their own other wallet.
+                if e["ts"] < now - STALE or again or (e["kind"] == "send" and e["to"] in family):
+                    hush.append(e)
+                else:
+                    groups[(e["kind"], e["slug"])].append(e)
+            self.db.save(hush)
+            for (kind, slug), evs in groups.items():
+                if not self.alert(label, chain, kind, slug, evs):
+                    raise ApiError(-1, "Telegram: message not sent")
+                self.db.save(evs)
+        if self.db.q("SELECT 1 FROM wallets WHERE address=?", (wallet,)):
+            self.db.q("INSERT OR REPLACE INTO cursors VALUES(?,?,?)", (wallet, chain, now))
+
+    def alert(self, label, chain, kind, slug, evs):
+        wallet, n = evs[0]["address"], sum(e["qty"] for e in evs)
+        known = all(e["usd"] is not None for e in evs)
+        total = sum(e["usd"] for e in evs) if known else None
+        verb = {"buy": T("αγόρασε", "bought"), "sell": T("πούλησε", "sold"), "mint": T("πήρε (mint ή δώρο)", "minted or got"),
+                "send": T("έστειλε σε άλλο wallet", "moved to another wallet"), "list": T("έβαλε προς πώληση", "listed for sale")}[kind]
+        icon = {"buy": "🟢", "sell": "🔴", "mint": "🎁", "send": "📤", "list": "🏷"}[kind]
+        lines = [f"{icon} {self.who(wallet, label)} <b>{verb}</b> {n}× {coll_link(slug)}", f"{esc(chain)} · {ago(evs[-1]['ts'])}"]
+        if kind not in ("mint", "send") and known:
+            each = T(" το ένα", " each") if n > 1 else ""
+            lines.append({"buy": T("Πλήρωσε", "Paid"), "sell": T("Το έδωσε", "Sold for"), "list": T("Ζητάει", "Asking")}[kind]
+                         + f": {money(total / n)}{each}")
+        sweep, fl, sales, info = False, None, None, {}
+        if kind == "buy":
+            try:
+                floor, sym, sales = self.sea.stats(slug)
+                fl = self.prices.usd(floor, sym)
+                if fl:
+                    lines.append(T("Το φθηνότερο τώρα", "Cheapest now") + f": {money(fl)}")
+            except ApiError as e:
+                log.warning("floor %s: %s", slug, e)
+            since = int(time.time()) - WINDOW
+            old = self.db.q("SELECT COALESCE(SUM(qty),0) FROM events WHERE address=? AND chain=? AND slug=? "
+                            "AND kind='buy' AND ts>=?", (wallet, chain, slug, since))[0][0]
+            told = self.db.q("SELECT 1 FROM sweeps WHERE address=? AND chain=? AND slug=? AND ts>=?",
+                             (wallet, chain, slug, since))
+            text, info = self.about(slug)
+            lines += text
+            if old + n >= SWEEP and not told:
+                sweep = True
+                lines.insert(0, T(f"🚨 <b>Μαζεύει πολλά:</b> {old + n} αγορές σε 3 μέρες", f"🚨 <b>Loading up:</b> {old + n} buys in 3 days"))
+        if kind == "sell":
+            gain, count = 0.0, 0
+            for e in evs:
+                b = self.db.q("SELECT usd, qty FROM events WHERE address=? AND chain=? AND token=? AND kind='buy' "
+                              "AND ts<=? ORDER BY ts DESC LIMIT 1", (wallet, chain, e["token"], e["ts"]))
+                if b and b[0][0] is not None and e["usd"] is not None and b[0][1] == e["qty"]:
+                    gain, count = gain + e["usd"] - b[0][0], count + 1
+            if count:
+                amount = money(abs(gain))
+                lines.append(T(f"📈 Κέρδισε {amount} από όταν το αγόρασε", f"📈 Made {amount} since buying") if gain >= 0 else
+                             T(f"📉 Έχασε {amount} από όταν το αγόρασε", f"📉 Lost {amount} since buying"))
+        loud = sweep
+        if kind == "list" and n >= SWEEP:
+            loud = True
+            lines.insert(0, T(f"⚠️ <b>Ίσως φεύγει από τη συλλογή:</b> έβαλε {n} μαζί προς πώληση", f"⚠️ <b>May be getting out:</b> listed {n} at once"))
+        agree = None
+        if kind in ("buy", "sell"):
+            agree = self.agreement(wallet, chain, kind, slug)
+            if agree:
+                loud = True
+                lines.insert(0, T(f"🔥 <b>{agree[1]} από τους traders σου αγοράζουν το ίδιο</b>", f"🔥 <b>{agree[1]} of my traders are buying this</b>") if kind == "buy" else
+                             T(f"🚨 <b>{agree[1]} από τους traders σου πουλάνε το ίδιο</b>", f"🚨 <b>{agree[1]} of my traders are selling this</b>"))
+        if kind == "buy":
+            lines += self.advice(wallet, chain, slug, total / n if known and total else None, fl, sales, info,
+                                 agree[1] if agree else self.people(chain, slug, "buy", wallet), sweep)
+        mine = self.db.q("SELECT n FROM mine WHERE slug=?", (slug,))
+        if mine and kind != "mint":
+            lines += ["", T(f"📌 <b>{OWNER}, έχεις κι εσύ {mine[0][0]}.</b>", f"📌 <b>{OWNER}, you hold {mine[0][0]} too.</b>") + (
+                T(" Δες αν θέλεις να πουλήσεις πριν πέσει η τιμή.", " Check if you want to sell before the price drops.") if kind in ("sell", "list") else "")]
+            loud = loud or kind in ("sell", "list")
+        ok = self.tg.send("\n".join(lines), silent=not loud and (
+            kind == "mint" or self.db.setting("sound", "signals") != "all"))
+        if ok and kind == "buy" and fl:
+            self.note(chain, slug, wallet, label, fl, info.get("fee", 0))
+        if ok and agree:
+            self.db.q("INSERT OR REPLACE INTO agreed VALUES(?,?,?)", (*agree, int(time.time())))
+        if ok and sweep:
+            self.db.q("INSERT OR REPLACE INTO sweeps VALUES(?,?,?,?)", (wallet, chain, slug, int(time.time())))
+        return ok
+
+    def who(self, wallet, label):
+        x = self.db.q("SELECT x FROM wallets WHERE address=?", (wallet,))
+        out = f'<a href="https://opensea.io/{wallet}">{esc(label)}</a>'
+        return out + (f' (<a href="https://x.com/{x[0][0]}">X</a>)' if x and x[0][0] else "")
+
+    def about(self, slug):
+        """Who is behind the collection: X, site and age."""
+        try:
+            c = self.sea.collection(slug)
+        except ApiError as e:
+            log.warning("collection %s: %s", slug, e)
+            return [], {}
+        info = {"fee": sum(float(f.get("fee") or 0) for f in c.get("fees") or [] if f.get("required"))}
+        bits, x, site = [], c.get("twitter_username") or "", c.get("project_url") or ""
+        if re.fullmatch(r"\w{1,15}", x):
+            bits.append(f'<a href="https://x.com/{x}">' + T("X της συλλογής", "collection X") + "</a>")
+        if site.startswith("https://"):
+            bits.append(f'<a href="{esc(site)}">site</a>')
+        try:
+            info["days"] = days = int((time.time() - time.mktime(time.strptime((c.get("created_date") or "")[:10], "%Y-%m-%d"))) / 86400)
+            bits.append(("🆕 " if days <= 14 else "") + T(f"{max(days, 0)} ημερών", f"{max(days, 0)} days old"))
+        except ValueError:
+            pass
+        return ([" · ".join(bits)] if bits else []), info
+
+    def people(self, chain, slug, kind, plus=None):
+        """How many different people made this move in 72 hours."""
+        rows = self.db.q("SELECT DISTINCT COALESCE(w.grp, w.address) FROM events e JOIN wallets w ON w.address=e.address "
+                         "WHERE e.kind=? AND e.slug=? AND e.chain=? AND e.ts>=?",
+                         (kind, slug, chain, int(time.time()) - WINDOW))
+        me = self.db.q("SELECT COALESCE(grp, address) FROM wallets WHERE address=?", (plus,)) if plus else []
+        return len({x[0] for x in rows} | {x[0] for x in me})
+
+    def record(self, wallet):
+        """Of the round trips we saw from this person: (won, total)."""
+        rows = self.db.q("SELECT s.usd, (SELECT b.usd FROM events b WHERE b.address=s.address AND b.chain=s.chain "
+                         "AND b.token=s.token AND b.kind='buy' AND b.ts<=s.ts AND b.qty=s.qty ORDER BY b.ts DESC LIMIT 1) "
+                         "FROM events s JOIN wallets w ON w.address=s.address WHERE s.kind='sell' AND "
+                         "COALESCE(w.grp, w.address)=(SELECT COALESCE(grp, address) FROM wallets WHERE address=?)", (wallet,))
+        done = [(a, b) for a, b in rows if a is not None and b is not None]
+        return sum(a > b for a, b in done), len(done)
+
+    def advice(self, wallet, chain, slug, paid, floor, sales, info, buyers, sweep):
+        """Fixed rules, not a prediction. Always says why."""
+        good, bad, score = [], [], 0
+        if buyers >= 2:
+            good.append(T(f"το αγοράζουν {buyers} από τους traders σου", f"{buyers} of my traders are buying")); score += 2
+        if sweep:
+            good.append(T("αγοράζει πολλά, όχι ένα", "buying many, not just one")); score += 1
+        if paid and floor:
+            gap = floor / paid - 1
+            if gap > .25:
+                bad.append(T(f"έχει ήδη ανέβει {gap:.0%}, θα το πάρεις πιο ακριβά από αυτόν", f"already up {gap:.0%}, you would pay more than they did")); score -= 2
+            elif gap <= .05:
+                good.append(T("το βρίσκεις στην τιμή που το πήρε ή φθηνότερα", "you can get it at their price or lower")); score += 1
+        if sales is not None:
+            if sales >= 20:
+                good.append(T(f"πουλιέται εύκολα ({sales:.0f} πωλήσεις το 24ωρο)", f"easy to sell ({sales:.0f} sales in 24h)")); score += 1
+            elif sales < 5:
+                bad.append(T(f"δύσκολα θα το πουλήσεις ({sales:.0f} πωλήσεις το 24ωρο)", f"hard to sell ({sales:.0f} sales in 24h)")); score -= 2
+        out = self.people(chain, slug, "sell")
+        if out:
+            bad.append(T(f"{out} traders ήδη πουλάνε", f"{out} traders already selling") if out > 1 else T("ένας trader ήδη πουλάει", "one trader is already selling")); score -= 1 + (out > 1)
+        won, total = self.record(wallet)
+        if total >= 5:
+            if won / total >= .6:
+                good.append(T(f"κέρδισε στις {won} από τις {total} πωλήσεις του που είδα", f"won {won} of the {total} trades I saw")); score += 1
+            elif won / total < .45:
+                bad.append(T(f"κέρδισε μόνο στις {won} από τις {total} πωλήσεις του που είδα", f"won only {won} of the {total} trades I saw")); score -= 1
+        if info.get("days", 99) <= 3:
+            bad.append(T("ολοκαίνουργια συλλογή, μεγάλο ρίσκο", "brand new collection, high risk"))
+        if floor and floor > self.budget:
+            head = T("👛 Πιο ακριβό από το όριό σου, απλώς να το ξέρεις", "👛 Over my budget, just so I know")
+        elif not floor:
+            head = T("❔ Δεν βρήκα τιμή, δεν μπορώ να πω", "❔ No price found, cannot say")
+        else:
+            head = T("👍 Αξίζει να το δεις", "👍 Worth a look") if score >= 3 else T("👀 Περίμενε και κοίτα", "👀 Wait and watch") if score >= 1 else T("✋ Άσ' το προς το παρόν", "✋ Skip for now")
+        self.icon = head[0]
+        lines = ["", f"💡 <b>{head}</b>"]
+        if good:
+            lines.append(T("Καλό: ", "Good: ") + ", ".join(good))
+        if bad:
+            lines.append(T("Πρόσεξε: ", "Careful: ") + ", ".join(bad))
+        if floor and floor <= self.budget and 0 <= info.get("fee", 0) < 50:
+            even = money(floor / (1 - info.get("fee", 0) / 100))
+            lines.append(T(f"Αν πάρεις το φθηνότερο ({money(floor)}), για να μη χάσεις πρέπει να πουληθεί πάνω από {even}, συν gas.",
+                           f"Buying the cheapest ({money(floor)}) breaks even above {even}, plus gas."))
+        return lines
+
+    def ideas(self):
+        """What most of them are buying now."""
+        since, rows = int(time.time()) - WINDOW, []
+        for chain, slug, last in self.db.q("SELECT chain, slug, MAX(ts) FROM events WHERE kind='buy' AND ts>=? "
+                                           "GROUP BY chain, slug", (since,)):
+            buy, sell = self.people(chain, slug, "buy"), self.people(chain, slug, "sell")
+            n = self.db.q("SELECT SUM(qty) FROM events WHERE kind='buy' AND chain=? AND slug=? AND ts>=?", (chain, slug, since))[0][0]
+            if buy > sell or n >= SWEEP:
+                rows.append((buy - sell, n, last, chain, slug, buy, sell))
+        out = []
+        for _, n, _, chain, slug, buy, sell in sorted(rows, reverse=True)[:12]:
+            try:
+                floor, sym, sales = self.sea.stats(slug)
+            except ApiError:
+                continue
+            fl = self.prices.usd(floor, sym)
+            if not fl or fl > self.budget:
+                continue
+            mine = self.db.q("SELECT n FROM mine WHERE slug=?", (slug,))
+            if buy > 1 and not sell:
+                verdict = T("🔥 Δυνατό σήμα: συμφωνούν πάνω από ένας και κανείς τους δεν πουλάει.", "🔥 Strong signal: more than one agrees and none of them is selling.")
+            elif sell:
+                verdict = T("⚠️ Πρόσεχε: κάποιος από αυτούς ήδη πουλάει.", "⚠️ Careful: one of them is already selling.")
+            else:
+                verdict = T("👀 Μόνο ένας το αγοράζει. Δες το πριν βιαστείς.", "👀 Only one is buying. Look before you jump.")
+            who = T(f"{buy} από τους traders σου έκαναν" if buy > 1 else "Ένας trader σου έκανε", f"{buy} of my traders made" if buy > 1 else "One trader made")
+            out.append(f"<b>{len(out) + 1}. {coll_link(slug)}</b> ({esc(chain)})\n{who} " + T(f"{n} αγορές σε 3 μέρες.", f"{n} buys in 3 days.")
+                       + "\n" + T(f"Το φθηνότερο κάνει {money(fl)}.", f"Cheapest one is {money(fl)}.")
+                       + (T(f" Πουλήθηκαν {sales:,.0f} το τελευταίο 24ωρο.", f" {sales:,.0f} sold in the last 24h.") if sales is not None else "")
+                       + f"\n{verdict}" + (T(f"\n📌 Έχεις ήδη {mine[0][0]}.", f"\n📌 I already hold {mine[0][0]}.") if mine else ""))
+            if len(out) == 5:
+                break
+        if not out:
+            return T("Τίποτα αξιόλογο στα λεφτά σου τώρα. Και το να μη βάλεις λεφτά σήμερα είναι κίνηση.",
+                     "Nothing worth it in my budget right now. Not spending today is also a move.")
+        return (T(f"🔥 <b>Τι αγοράζουν τώρα οι traders σου</b>\nΜόνο όσα κάνουν έως {money(self.budget)}", f"🔥 <b>What the traders I follow are buying</b>\nOnly things up to {money(self.budget)}")
+                + "\n\n" + "\n\n".join(out) + "\n\n" + T("Σου δείχνω τι κάνουν άλλοι. Δεν σημαίνει ότι θα βγάλεις κέρδος.", "This is what others do, not a promise of profit."))
+
+    def watch_floors(self):
+        """Checks the price of everything you hold once a day, a few at a time."""
+        now = int(time.time())
+        rows = self.db.q("SELECT m.slug, m.n, f.usd, f.ts FROM mine m LEFT JOIN floors f ON f.slug=m.slug "
+                         "WHERE f.ts IS NULL OR f.ts<? ORDER BY COALESCE(f.ts, 0) LIMIT 4", (now - 86400,))
+        for slug, n, old, ts in rows:
+            try:
+                floor, sym, _ = self.sea.stats(slug)
+            except ApiError as e:
+                if e.status not in (400, 404):
+                    raise
+                floor, sym = 0, ""
+            usd = self.prices.usd(floor, sym) if floor else 0
+            if usd is None and sym.upper() in COINS:    # CoinGecko did not answer, later
+                continue
+            usd = usd or 0
+            # Only when comparing yesterday with today, and only for real money.
+            if old and usd and now - ts < 3 * 86400 and max(old, usd) * n >= 5 and abs(usd / old - 1) >= MOVE:
+                up = usd > old
+                text = (("📈 " if up else "📉 ") + T(f"<b>{OWNER}, κουνήθηκε κάτι δικό σου</b>", f"<b>{OWNER}, something you hold moved</b>") + f"\n{coll_link(slug)}: "
+                        + f"{money(old)} → {money(usd)} ({usd / old - 1:+.0%})\n" + T(f"Έχεις {n}.", f"You hold {n}.") + " "
+                        + (T("Δες αν θέλεις να πουλήσεις.", "Check if you want to sell.") if up else T("Δες τι έγινε πριν αποφασίσεις.", "See what happened before deciding.")))
+                if not self.tg.send(text):
+                    return
+            self.db.q("INSERT OR REPLACE INTO floors VALUES(?,?,?)", (slug, usd, now))
+
+    def refresh_mine(self):
+        """What your own public wallets hold, every 6 hours."""
+        if time.time() - float(self.db.setting("mine_at", 0)) < 6 * 3600:
+            return
+        self.db.set("mine_at", int(time.time() - 5.5 * 3600))     # if it fails, again in half an hour
+        name = self.db.setting("me", ME)
+        if not name:
+            return
+        addr, _ = self.sea.resolve(name)
+        have = defaultdict(int)
+        for w in {addr, *self.sea.linked(name)}:
+            for chain in MY_CHAINS if ADDR.match(w) else []:
+                try:
+                    for slug, n in self.sea.holdings(chain, w).items():
+                        have[slug] += n
+                except ApiError as e:
+                    if e.status not in (400, 404):
+                        raise
+                    log.warning("your NFTs on %s: %s", chain, e)
+        self.db.set("my_wallets", ",".join(sorted(w for w in {addr, *self.sea.linked(name)} if ADDR.match(w))))
+        self.db.q("DELETE FROM mine")
+        for slug, n in have.items():
+            self.db.q("INSERT INTO mine VALUES(?,?)", (slug, n))
+        self.db.set("mine_at", int(time.time()))
+
+    # ---------- journal ----------
+    def note(self, chain, slug, wallet, label, floor, fee):
+        """Saves the verdict and the floor at that moment. Same verdict, same collection: once in 24 hours."""
+        now = int(time.time())
+        if not self.db.q("SELECT 1 FROM notes WHERE chain=? AND slug=? AND icon=? AND ts>?", (chain, slug, self.icon, now - 86400)):
+            self.db.q("INSERT INTO notes(ts, chain, slug, address, label, icon, floor, fee) VALUES(?,?,?,?,?,?,?,?)",
+                      (now, chain, slug, wallet, label, self.icon, floor, fee))
+
+    def follow_up(self):
+        """Checks the floor again after 1, 3 and 7 days. -1 = missed it, not counted."""
+        now, floors = time.time(), {}
+        for days in (1, 3, 7):
+            for i, ts, slug in self.db.q(f"SELECT id, ts, slug FROM notes WHERE d{days} IS NULL AND ts<=? ORDER BY ts LIMIT 10",
+                                         (int(now) - days * 86400,)):
+                if now - ts - days * 86400 > 12 * 3600:     # the Pi was off, the price is no longer from that day
+                    value = -1
+                else:
+                    if slug not in floors:
+                        try:
+                            floor, sym, _ = self.sea.stats(slug)
+                        except ApiError as e:
+                            if e.status not in (400, 404):
+                                raise
+                            floor, sym = 0, ""
+                        floors[slug] = (self.prices.usd(floor, sym) if floor else -1)
+                    value = floors[slug]
+                    if value is None:       # no exchange rate now, next round
+                        continue
+                self.db.q(f"UPDATE notes SET d{days}=? WHERE id=?", (value, i))
+
+    def my_trades(self):
+        """Your own buys and sells, from your public wallets, every 2 hours."""
+        mine, last = (self.db.setting("my_wallets") or "").split(","), self.db.setting("trades_at")
+        now = int(time.time())
+        if not mine[0] or (last and now - int(last) < 2 * 3600):
+            return
+        since = int(last) - OVERLAP if last else now - OVERLAP
+        for w in mine:
+            for chain in MY_CHAINS:
+                try:
+                    evs, _ = self.sea.events(f"/events/accounts/{w}", [
+                        ("chain", chain), ("event_type", "sale"), ("after", since), ("limit", 200)], pages=2)
+                except ApiError as e:
+                    if e.status not in (400, 404):
+                        raise
+                    continue
+                for ev in sorted(evs, key=lambda e: e.get("event_timestamp") or 0):
+                    e = parse(ev, w, chain, self.prices)
+                    if not e or e["kind"] not in ("buy", "sell") or self.db.q("SELECT 1 FROM trades WHERE id=?", (e["id"],)):
+                        continue
+                    n = self.db.q("SELECT id, icon, label, ts FROM notes WHERE chain=? AND slug=? AND ts<=? AND ts>? "
+                                  "ORDER BY ts DESC LIMIT 1", (chain, e["slug"], e["ts"], e["ts"] - 7 * 86400)) if e["kind"] == "buy" else []
+                    did = T("αγόρασες", "you bought") if e["kind"] == "buy" else T("πούλησες", "you sold")
+                    text = T("📝 Σε είδα: ", "📝 Saw it: ") + f"{did} {esc(e['name'])}, {coll_link(e['slug'])}, {money(e['usd'])}"
+                    if n:
+                        text += T(f"\nΌταν το πήρε ο {esc(n[0][2])}, σου είχα γράψει {n[0][1]}", f"\nWhen {esc(n[0][2])} bought it, I said {n[0][1]}")
+                    if not self.tg.send(text, silent=True):
+                        return
+                    self.db.q("INSERT INTO trades VALUES(?,?,?,?,?,?,?,?)", (
+                        e["id"], e["ts"], chain, e["slug"], e["token"], e["kind"], e["usd"], n[0][0] if n else None))
+        self.db.set("trades_at", now)
+
+    @staticmethod
+    def tally(rows):
+        """[(floor then, fee, floor after)] -> (count, in profit, median result after fees)"""
+        got = [after * (1 - fee / 100) / then - 1 for then, fee, after in rows if then and after is not None and after >= 0]
+        return (len(got), sum(g > 0 for g in got), statistics.median(got)) if got else (0, 0, 0)
+
+    def c_notes(self, _=""):
+        notes = self.db.q("SELECT icon, label, slug, ts, floor, fee, d1, d3, d7 FROM notes ORDER BY ts DESC")
+        if not notes:
+            return T("📝 Δεν έχω αποτελέσματα ακόμη. Κάθε φορά που σου λέω 👍 👀 ή ✋, κρατάω την τιμή και μετά κοιτάω αν είχα δίκιο.", "📝 No results yet. Every time I say 👍 👀 or ✋ I save the price, then check if I was right.")
+        out = [T("📝 <b>Είχα δίκιο;</b>", "📝 <b>Was I right?</b>"), T(f"Κράτησα {len(notes)} συμβουλές. Αν αγόραζες κάθε φορά το φθηνότερο:", f"{len(notes)} calls saved. If you had bought the cheapest each time:"), ""]
+        names, counted = {"👍": T("Αξίζει να το δεις", "Worth a look"), "👀": T("Περίμενε", "Wait"), "✋": T("Άσ' το", "Skip"), "👛": T("Ακριβό για σένα", "Over budget")}, 0
+        for icon, name in names.items():
+            bits = []
+            for col, d in ((6, 1), (7, 3), (8, 7)):
+                n, won, mid = self.tally([(x[4], x[5], x[col]) for x in notes if x[0] == icon])
+                if n:
+                    bits.append(T(f"μετά από {d} μέρες: {won} στις {n} με κέρδος, συνήθως {mid:+.0%}", f"after {d} days: {won} of {n} in profit, typically {mid:+.0%}"))
+                counted += n if d == 3 else 0
+            if any(x[0] == icon for x in notes):
+                out.append(f"{icon} {name}\n   " + ("\n   ".join(bits) or T("περιμένω να περάσει 1 μέρα", "waiting for 1 day to pass")))
+        people = defaultdict(list)
+        for x in notes:
+            people[x[1]].append((x[4], x[5], x[7]))
+        rank = sorted(((self.tally(v), k) for k, v in people.items()), key=lambda t: -t[0][2])
+        rank = [(t, k) for t, k in rank if t[0] >= 3]
+        if rank:
+            out += ["", T("<b>Ποιος trader τα πάει καλά (σε 3 μέρες)</b>", "<b>Best traders to follow (3 days)</b>")]
+            out += [f"{'🟢' if t[2] > 0 else '🔴'} {esc(k)}: " + T(f"{t[1]} στις {t[0]} με κέρδος, συνήθως {t[2]:+.0%}", f"{t[1]} of {t[0]} in profit, typically {t[2]:+.0%}") for t, k in rank[:10]]
+        out += ["", T("<b>Οι τελευταίες συμβουλές</b>", "<b>Latest calls</b>")]
+        for icon, label, slug, ts, floor, fee, d1, d3, d7 in notes[:6]:
+            now = next((v for v in (d7, d3, d1) if v is not None and v >= 0), None)
+            out.append(f"{icon} {time.strftime('%d/%m', time.localtime(ts))} {coll_link(slug)} ({esc(label)}): {money(floor)}"
+                       + (f" → {money(now)}" if now is not None else ""))
+        out += ["", T("<b>Οι δικές σου αγορές</b>", "<b>My own trades</b>")] + self.my_result()
+        if counted < 20:
+            out += ["", T(f"Μόνο {counted} έχουν κλείσει 3 μέρες. Κάτω από 20 μπορεί να είναι τύχη.", f"Only {counted} are 3 days old. Under 20 it can be luck.")]
+        out += ["", T("Χωρίς gas. Η τιμή δεν είναι σίγουρη πώληση, μπορεί να μη βρεις αγοραστή.", "Gas not included. A listed price is not a guaranteed sale.")]
+        return "\n".join(out)
+
+    def my_result(self):
+        held, gain, done, wins, noted, buys = defaultdict(list), 0.0, 0, 0, 0, 0
+        for chain, token, side, usd, n in self.db.q("SELECT chain, token, side, usd, note FROM trades ORDER BY ts"):
+            if side == "buy":
+                held[(chain, token)].append(usd)
+                buys, noted = buys + 1, noted + (n is not None)
+            elif held[(chain, token)]:
+                paid = held[(chain, token)].pop(0)
+                if paid is not None and usd is not None:
+                    gain, done, wins = gain + usd - paid, done + 1, wins + (usd > paid)
+        if not buys:
+            return [T("Καμία αγορά σου από τότε που ξεκίνησα. Θα τις βλέπω μόνος μου.", "No buys since I started. I will spot them on my own.")]
+        out = [T(f"{buys} αγορές, οι {noted} αφού σου είχα γράψει για τη συλλογή", f"{buys} buys, {noted} after a call from me")]
+        if done:
+            out.append(T(f"Πούλησες {done}, τα {wins} με κέρδος. Σύνολο", f"Sold {done}, {wins} in profit. Total") + f" {'+' if gain >= 0 else '-'}{money(abs(gain))}" + T(" πριν τα fees", " before fees"))
+        return out
+
+    def digest(self):
+        try:
+            now = datetime.now(ZoneInfo("Europe/Athens"))
+        except Exception:
+            now = datetime.now()
+        day = now.strftime("%Y-%m-%d")
+        if now.hour >= DIGEST_HOUR and self.db.setting("digest") != day and self.tg.send(self.ideas(), silent=True):
+            self.db.set("digest", day)
+            if now.weekday() == 6:      # Sunday: the week's results too
+                self.tg.send(self.c_notes(), silent=True)
+
+    def agreement(self, wallet, chain, kind, slug):
+        """How many people made the same move in 72 hours. Speaks only when the number grows."""
+        since = int(time.time()) - WINDOW
+        rows = self.db.q("SELECT DISTINCT COALESCE(w.grp, w.address) FROM events e JOIN wallets w ON w.address=e.address "
+                         "WHERE e.kind=? AND e.slug=? AND e.chain=? AND e.ts>=?", (kind, slug, chain, since))
+        me = self.db.q("SELECT COALESCE(grp, address) FROM wallets WHERE address=?", (wallet,))
+        n = len({x[0] for x in rows} | {x[0] for x in me})
+        key = f"{kind}|{chain}|{slug}"
+        told = self.db.q("SELECT n FROM agreed WHERE k=? AND ts>=?", (key, since))
+        return (key, n) if n >= 2 and n > (told[0][0] if told else 1) else None
+
+    def track(self, addr, label, grp=None):
+        try:
+            x = self.sea.x_handle(addr)
+        except ApiError as e:
+            log.warning("X %s: %s", label, e)
+            x = None
+        self.db.q("INSERT OR IGNORE INTO wallets(address, label, grp, x) VALUES(?,?,?,?)", (addr, label, grp, x))
+        # If it was already in as someone's second wallet, it gets its own name.
+        self.db.q("UPDATE wallets SET label=?, main=NULL, x=COALESCE(?, x), grp=COALESCE(?, grp) WHERE address=?", (label, x, grp, addr))
+        self.link(addr, label)
+        return x
+
+    def link(self, addr, label):
+        """Adds the other public wallets of the same profile, as one person."""
+        try:
+            more = [w for w in self.sea.linked(addr) if w != addr]
+        except ApiError as e:
+            log.warning("wallets of %s: %s", label, e)
+            return
+        grp, x = self.db.q("SELECT COALESCE(grp, address), x FROM wallets WHERE address=?", (addr,))[0]
+        for w in more:
+            self.db.q("INSERT OR IGNORE INTO wallets(address, label, grp, x, main) VALUES(?,?,?,?,?)", (w, label, grp, x, addr))
+
+    def poll_swaps(self, wallet, label):
+        acts, new = self.sea.swaps(wallet), []
+        first = not self.db.q("SELECT 1 FROM cursors WHERE address=? AND chain='swaps'", (wallet,))
+        for a in acts:
+            src, dst = a.get("from_token") or {}, a.get("to_token") or {}
+            if a.get("type") != "swap" or not src or not dst:
+                continue
+            key = "|".join([wallet, a.get("chain") or "", a.get("transaction_hash") or "",
+                            src.get("address") or "", dst.get("address") or ""])
+            if not self.db.q("SELECT 1 FROM swaps WHERE id=?", (key,)):
+                new.append((key, a, src, dst))
+        for key, a, src, dst in reversed(new):
+            when = float(a.get("timestamp") or 0)
+            when = when / 1000 if when > 1e11 else when     # seconds or milliseconds
+            if not first and not (when and when < time.time() - STALE):
+                text = self.swap_text(wallet, label, a, src, dst)
+                if text and not self.tg.send(text, silent=self.db.setting("sound", "signals") != "all"):
+                    raise ApiError(-1, "Telegram: message not sent")
+            self.db.q("INSERT OR IGNORE INTO swaps VALUES(?,?)", (key, wallet))
+        self.db.q("INSERT OR REPLACE INTO cursors VALUES(?,'swaps',?)", (wallet, int(time.time())))
+
+    def swap_text(self, wallet, label, a, src, dst):
+        try:
+            usd = max(float(src.get("amount_usd") or 0), float(dst.get("amount_usd") or 0))
+        except ValueError:
+            usd = 0
+        if usd < MIN_SWAP:
+            return None
+        s1, s2 = self.token_name(src, a), self.token_name(dst, a)
+        base = STABLE | set(COINS)
+        in1, in2 = s1.upper() in base, s2.upper() in base
+        if in1 and in2:          # ETH <-> USDC says nothing
+            return None
+        head = T("🟢 Αγόρασε token", "🟢 Bought a token") if in1 else T("🔴 Πούλησε token", "🔴 Sold a token") if in2 else T("🔄 Άλλαξε token", "🔄 Swapped tokens")
+        main = src if in2 else dst
+        chain = main.get("chain") or a.get("chain") or ""
+        return (f"<b>{head}</b>: {self.who(wallet, label)}\n{float(src.get('amount_token') or 0):,.4g} {esc(s1)} → "
+                f"{float(dst.get('amount_token') or 0):,.4g} {esc(s2)} ({esc(chain)})\n💵 {money(usd)} · "
+                f'<a href="https://opensea.io/token/{esc(chain)}/{esc(main.get("address") or "")}">token</a>')
+
+    def token_name(self, t, a):
+        addr, chain = (t.get("address") or "").lower(), t.get("chain") or a.get("chain") or ""
+        if addr in ("", ZERO, "0x" + "e" * 40):
+            return {"ape_chain": "APE", "hyperevm": "HYPE", "monad": "MON", "bsc": "BNB", "polygon": "POL"}.get(chain, "ETH")
+        if (chain, addr) not in self.symbols:
+            try:
+                self.symbols[(chain, addr)] = self.sea.symbol(chain, addr) or addr[:8]
+            except ApiError:
+                return addr[:8]
+        return self.symbols[(chain, addr)]
+
+    def due(self, wallet, chain):
+        """Active ones are checked every time, quiet ones less often, depending on how many wallets there are."""
+        c = self.db.q("SELECT ts FROM cursors WHERE address=? AND chain=?", (wallet, chain))
+        if not c:
+            return True
+        age, recent = time.time() - c[0][0], int(time.time() - 3 * 86400)
+        if chain == "swaps":
+            live = self.db.q("SELECT 1 FROM events WHERE address=? AND ts>? LIMIT 1", (wallet, recent))
+            wait = 2 * POLL
+        else:
+            live = self.db.q("SELECT 1 FROM events WHERE address=? AND chain=? AND ts>? LIMIT 1", (wallet, chain, recent))
+            wait = POLL
+        return age >= (wait if live else self.quiet()) - 30
+
+    def quiet(self):
+        return max(900, len(self.wallets()) * (len(CHAINS) + 1) * 3600 / (MAX_PER_HOUR * .45))
+
+    def seed(self):
+        if self.db.setting("seeded5"):
+            return
+        for name, grp in SEED:
+            try:
+                addr, user = self.sea.resolve(name)
+                boss = self.sea.resolve(grp)[0] if grp else None
+            except ApiError as e:
+                if e.status != 404:
+                    raise
+                log.warning("no longer exists: %s", name)     # changed name, does not block the others
+                continue
+            if ADDR.match(addr):
+                self.track(addr, user if user and not ADDR.match(user.lower()) else name[:10], boss)
+        self.relink()
+        self.db.set("seeded5", 1)
+        if not self.wallets():
+            self.tg.send(T("Ξεκίνησα! Πάτα ⚙️ Ρυθμίσεις και ➕ για να μου πεις ποιους να βλέπω.", "Started! Tap ⚙️ Settings, then ➕ to tell me who to watch."), kb=self.keyboard())
+            return
+        self.tg.send(T("Ξεκίνησα! Βλέπω: ", "Started! Watching: ") + ", ".join(esc(l) for l in dict.fromkeys(l for _, l in self.wallets()))
+                     , kb=self.keyboard())
+
+    def drop(self, main):
+        for (addr,) in self.db.q("SELECT address FROM wallets WHERE address=? OR main=?", (main, main)):
+            for t in ("wallets", "cursors", "events", "sweeps", "swaps"):
+                self.db.q(f"DELETE FROM {t} WHERE address=?", (addr,))
+
+    def relink(self):
+        """Once a day, in case they linked a new wallet."""
+        if time.time() - float(self.db.setting("linked_at", 0)) < 86400:
+            return
+        self.db.set("linked_at", int(time.time()))
+        for addr, label in self.db.q("SELECT address, label FROM wallets WHERE main IS NULL"):
+            self.link(addr, label)
+
+    def paused(self):
+        return float(self.db.setting("pause", 0)) > time.time()
+
+    def cycle(self):
+        if self.paused():
+            return
+        errors = []
+        try:
+            self.seed()
+        except ApiError as e:
+            errors.append(str(e))
+        for wallet, label in self.wallets():
+            for chain in ["swaps"] + CHAINS:
+                if self.paused():
+                    return
+                try:
+                    if self.off.get((wallet, chain), 0) > time.time() or not self.due(wallet, chain):
+                        continue
+                    if chain == "swaps":
+                        self.poll_swaps(wallet, label)
+                    else:
+                        self.poll_one(wallet, label, chain)
+                except ApiError as e:
+                    log.warning("%s/%s: %s", label, chain, e)
+                    if e.status in (400, 404):      # not accepted: again tomorrow, without affecting the rest
+                        self.off[(wallet, chain)] = time.time() + 86400
+                        if chain not in self.told and self.tg.send(
+                                T(f"ℹ️ Το OpenSea δεν μου δίνει κινήσεις του {esc(label)} στο {esc(chain)} ({e.status}). Ξαναδοκιμάζω αύριο.", f"ℹ️ OpenSea has no {esc(chain)} activity for {esc(label)} ({e.status}). Trying again tomorrow."), silent=True):
+                            self.told.add(chain)
+                        continue
+                    errors.append(f"{chain}: {e}")
+                except Exception:
+                    log.exception("%s/%s", label, chain)
+                    errors.append(f"{chain}: unexpected error (see the log)")
+        for job in (self.relink, self.refresh_mine, self.watch_floors, self.my_trades, self.follow_up, self.digest, self.prune):
+            try:
+                job()
+            except Exception as e:      # does not stop the polling
+                log.warning("%s: %s", job.__name__, e)
+        self.errors = sorted(set(errors))
+        if errors:
+            self.fails += 1
+            if self.fails >= 3 and not self.warned:
+                hint = T("\nΤο OpenSea key δεν ισχύει ή έληξε.", "\nThe OpenSea key is invalid or expired.") if any("401" in e or "403" in e for e in errors) else ""
+                self.warned = self.tg.send(T("⚠️ Χάνω κινήσεις: ", "⚠️ Missing activity: ") + esc("; ".join(self.errors[:5])) + hint)
+        else:
+            if self.warned:
+                self.tg.send(T("✅ Όλα δουλεύουν πάλι.", "✅ All working again."))
+            self.fails, self.warned, self.last_ok = 0, False, time.time()
+
+    def prune(self):
+        """Keep 6 months, so the SD card does not fill up."""
+        if time.time() - float(self.db.setting("pruned", 0)) > 86400:
+            self.db.q("DELETE FROM events WHERE ts<?", (int(time.time()) - 180 * 86400,))
+            self.db.set("pruned", int(time.time()))
+
+    def watch(self):
+        self.sea.calm = True
+        while True:
+            start = time.time()
+            try:
+                self.cycle()
+            except Exception:
+                log.exception("cycle")
+            time.sleep(max(5, POLL - (time.time() - start)))
+
+    # ---------- commands ----------
+    def handle(self, text):
+        text = text.strip()
+        asked, self.waiting = self.waiting, None
+        if text in BUTTONS:
+            text = BUTTONS[text]
+        elif asked and not text.startswith("/"):
+            text = f"{asked} {text}"        # answer to what a button asked
+        cmd, _, arg = text.partition(" ")
+        cmd, arg = cmd.split("@")[0].lower(), arg.strip()
+        if cmd in ("/add", "/remove", "/find", "/budget") and not arg:
+            self.waiting = cmd
+            return {"/add": T("Στείλε μου το όνομα, το link ή τη διεύθυνση 0x του trader.", "Send me the trader's name, link or 0x address."),
+                    "/remove": T("Ποιον να βγάλω; Στείλε μου το όνομά του.", "Who should I remove? Send me the name."),
+                    "/find": T("Στείλε μου το link μιας συλλογής στο OpenSea και θα βρω ποιοι κερδίζουν εκεί.", "Send me an OpenSea collection link and I will find who wins there."),
+                    "/budget": T(f"Τώρα σου δείχνω πράγματα έως {money(self.budget)}. Στείλε μου το νέο ποσό, π.χ. 30", f"Showing things up to {money(self.budget)}. Send me the new amount, e.g. 30")}[cmd]
+        fn = {"/start": self.c_help, "/help": self.c_help, "/menu": self.c_menu, "/settings": self.c_settings, "/lang": self.c_lang,
+              "/explain": self.c_explain, "/about": self.c_about, "/list": self.c_list, "/add": self.c_add,
+              "/remove": self.c_remove, "/last": self.c_last, "/find": self.c_find, "/budget": self.c_budget,
+              "/advice": lambda _: self.ideas(), "/me": self.c_me, "/rate": self.c_rate, "/sound": self.c_sound, "/status": self.c_status,
+              "/test": self.c_test, "/check": self.c_check, "/notes": self.c_notes,
+              "/pause": self.c_pause, "/resume": self.c_resume}.get(cmd)
+        return fn(arg) if fn else T("Πάτα ένα από τα κουμπιά κάτω 👇", "Tap one of the buttons below 👇")
+
+    def keyboard(self):
+        i = 2 if LANG[0] == "en" else 1
+        return {"keyboard": [[{"text": b[i]} for b in row] for row in self.page], "resize_keyboard": True, "is_persistent": True}
+
+    def c_menu(self, _):
+        self.page = MAIN
+        return T("Τι θέλεις να δεις;", "What do you want to see?")
+
+    def c_settings(self, _):
+        self.page = SETTINGS
+        return T("⚙️ Τι θέλεις να αλλάξεις;", "⚙️ What do you want to change?")
+
+    def c_lang(self, arg):
+        LANG[0] = arg if arg in ("el", "en") else ("el" if LANG[0] == "en" else "en")
+        self.db.set("lang", LANG[0])
+        self.menu_commands()
+        self.page = MAIN
+        return T("🇬🇷 Από εδώ και πέρα ελληνικά.", "🇬🇧 English from now on.")
+
+    def menu_commands(self):
+        """Telegram's blue Menu button."""
+        rows = [("advice", "Τι αγοράζουν τώρα", "What they buy now"), ("me", "Τα δικά μου", "My NFTs"),
+                ("list", "Ποιους βλέπω", "Who I follow"), ("notes", "Πήγε καλά;", "Track record"),
+                ("explain", "Τι σημαίνουν τα μηνύματα", "What the messages mean"), ("settings", "Ρυθμίσεις", "Settings"),
+                ("check", "Έλεγχος σύνδεσης", "Connection check"), ("about", "Πώς φτιάχτηκε", "How it was made")]
+        self.tg.call("setMyCommands", commands=[{"command": c, "description": T(el, en)} for c, el, en in rows])
+
+    def hello(self):
+        """Once after an upgrade, so the buttons appear."""
+        if self.db.setting("version") != "2":
+            self.menu_commands()
+            if self.tg.send(self.c_help(""), kb=self.keyboard()):
+                self.db.set("version", 2)
+
+    def c_explain(self, _):
+        return T("❓ <b>Τι σημαίνουν όσα σου γράφω</b>\n\n"
+                 "<b>Trader σου</b>: κάποιος από τη λίστα «Ποιους βλέπω».\n"
+                 "<b>Το φθηνότερο</b> (floor): η χαμηλότερη τιμή που ζητάει κάποιος τώρα στη συλλογή.\n"
+                 "<b>Πουλήθηκαν 1.339 το 24ωρο</b>: έχει κίνηση, βρίσκεις εύκολα αγοραστή. Κάτω από 5, μπορεί να σου μείνει.\n\n"
+                 "🔥 Αγοράζουν το ίδιο πάνω από ένας\n🚨 Κάτι μεγάλο: μαζεύει πολλά ή πουλάνε πολλοί\n📌 Το έχεις κι εσύ\n\n"
+                 "👍 Αξίζει να το δεις\n👀 Περίμενε και κοίτα\n✋ Άσ' το\n👛 Πιο ακριβό από το όριό σου\n\n"
+                 "Το 👍 βγαίνει από κανόνες: πόσοι αγοράζουν, πόσο ανέβηκε, αν πουλιέται εύκολα. Δεν είναι πρόβλεψη. Δεν αγοράζω ποτέ εγώ, αποφασίζεις εσύ.",
+                 "❓ <b>What the messages mean</b>\n\n"
+                 "<b>My traders</b>: the wallets on the list I follow.\n<b>Cheapest</b> (floor): the lowest asking price in the collection.\n"
+                 "<b>1,339 sold in 24h</b>: active, easy to find a buyer. Under 5, you may get stuck with it.\n\n"
+                 "🔥 More than one is buying it\n🚨 Something big: loading up, or many selling\n📌 I hold it too\n\n"
+                 "👍 Worth a look\n👀 Wait and watch\n✋ Skip\n👛 Over my budget\n\n"
+                 "The 👍 comes from fixed rules: how many buy, how much it already moved, how easily it sells. Not a prediction. The bot never buys, I decide.")
+
+    def c_about(self, _):
+        return T("🛠 <b>Πώς φτιάχτηκε</b>\nΤο έφτιαξε η Tzo (@tzogirl) μαζί με τον Claude. Τρέχει όλη μέρα σε ένα παλιό Raspberry Pi.\n\n"
+                 "Διαβάζει δημόσια στοιχεία από το OpenSea, μου λέει τι αγοράζουν και τι πουλάνε οι traders που βλέπω, προσέχει τα δικά μου NFT και κρατάει σκορ αν είχε δίκιο.\n\n"
+                 "Δεν έχει private keys και δεν μπορεί να αγοράσει ή να πουλήσει.",
+                 f"🛠 <b>How it was made</b>\nBuilt by Tzo (@tzogirl) with Claude. Made to run all day on an old Raspberry Pi.\n\n"
+                 "It reads public OpenSea data, tells me what the traders I follow buy and sell, keeps an eye on my own NFTs and scores its own calls.\n\n"
+                 "It holds no private keys and cannot buy or sell.")
+
+    def c_help(self, _):
+        self.page = MAIN
+        return T(f"👋 <b>Γεια σου {OWNER}!</b>\nΒλέπω τι κάνουν οι traders που διάλεξες και σου γράφω όταν γίνει κάτι. Βλέπω και τα δικά σου NFT.\n\n"
+                 "Δεν χρειάζεται να θυμάσαι εντολές, πάτα τα κουμπιά κάτω 👇",
+                 f"👋 <b>Hi {OWNER}!</b>\nI watch the traders you picked and message you when something happens. I watch your own NFTs too.\n\n"
+                 "No commands to remember, just tap the buttons 👇")
+
+    def c_list(self, _):
+        out = []
+        for a, l in self.db.q("SELECT address, label FROM wallets WHERE main IS NULL ORDER BY label"):
+            n = self.db.q("SELECT COUNT(*) FROM wallets WHERE main=?", (a,))[0][0]
+            out.append(f'• {self.who(a, l)}' + (f" +{n} wallets" if n else "") + f"\n<code>{a}</code>")
+        return (T("👥 <b>Αυτούς βλέπω</b>\nΓράψε /last και το όνομα για τις κινήσεις του.\n\n", "👥 <b>Who I follow</b>\n\n") if out else "") + "\n".join(out) or T("Κανέναν ακόμη.", "Nobody yet.")
+
+    def pick(self, arg):
+        for a, l in self.db.q("SELECT address, label FROM wallets ORDER BY main IS NOT NULL"):
+            if arg.lower() in (a, l.lower()):
+                return a, l
+        return None
+
+    def c_add(self, arg):
+        if not arg:
+            return T("Γράψε: /add όνομα ή /add 0x...", "Type: /add name or /add 0x...")
+        name = arg.split()[0].rstrip("/").split("/")[-1]
+        try:
+            addr, user = self.sea.resolve(name)
+        except ApiError as e:
+            if not ADDR.match(name.lower()) or e.status not in (400, 404):
+                return T(f"Δεν το βρήκα ({esc(e)}).", f"Not found ({esc(e)}).")
+            addr, user = name.lower(), None
+        if not ADDR.match(addr):
+            return T("Βλέπω μόνο διευθύνσεις 0x, όχι Solana.", "Only 0x addresses, not Solana.")
+        if self.pick(addr):
+            return T("Τον βλέπω ήδη.", "Already watching.")
+        label = user or addr[:6] + "…" + addr[-4:]
+        x = self.track(addr, label)
+        extra = self.db.q("SELECT COUNT(*) FROM wallets WHERE main=?", (addr,))[0][0]
+        note = T(f"\nΜαζί με άλλα {extra} δικά του wallets.", f"\nPlus {extra} more of their wallets.") if extra else ""
+        note += T("\n⚠️ Πολλά wallets για το όριο του key, τα ήσυχα θα τα βλέπω αραιά.", "\n⚠️ Many wallets for one key, quiet ones are checked less often.") if self.quiet() > 3600 else ""
+        found = f"X: https://x.com/{x}" if x else T("Δεν δηλώνει X στο OpenSea.", "No X on their OpenSea profile.")
+        return T("✅ Βλέπω πλέον τον ", "✅ Now watching ") + f"{esc(label)}\n<code>{addr}</code>\n{found}{note}"
+
+    def c_remove(self, arg):
+        hit = self.pick(arg)
+        if not hit:
+            return T("Δεν είναι στη λίστα.", "Not on the list.")
+        main = self.db.q("SELECT main FROM wallets WHERE address=?", (hit[0],))[0][0]
+        self.drop(main or hit[0])       # or the second wallet would come back tomorrow
+        return T(f"🗑 Δεν βλέπω πια τον {esc(hit[1])}", f"🗑 Stopped watching {esc(hit[1])}")
+
+    def c_last(self, arg):
+        ws = self.wallets()
+        hit = self.pick(arg) if arg else (ws[0] if ws else None)
+        if not hit:
+            return T("Δεν είναι στη λίστα.", "Not on the list.")
+        rows = self.db.q("SELECT kind, slug, name, usd, ts FROM events WHERE address IN "
+                         "(SELECT address FROM wallets WHERE address=? OR main=?) AND kind IN ('buy','sell','mint') "
+                         "ORDER BY ts DESC LIMIT 12", (hit[0], hit[0]))
+        icon = {"buy": "🟢", "sell": "🔴", "mint": "🎁"}
+        return f"<b>{esc(hit[1])}</b>\n" + ("\n".join(
+            f"{icon[k]} {time.strftime('%d/%m %H:%M', time.localtime(t))} {coll_link(s)} {esc(n)} {'' if k == 'mint' else money(u)}"
+            for k, s, n, u, t in rows) or T("Καμία κίνηση από τότε που τον βλέπω (και 3 μέρες πριν).", "No activity since I started watching (and 3 days before)."))
+
+    def c_find(self, arg):
+        slug = arg.split("?")[0].rstrip("/").split("/")[-1].lower()
+        if not re.fullmatch(r"[a-z0-9_-]+", slug):
+            return T("Γράψε: /find και το όνομα από το link της συλλογής", "Type: /find and the name from the collection link")
+        self.tg.send(T(f"🔎 Ψάχνω στις πωλήσεις του {esc(slug)}…", f"🔎 Searching {esc(slug)} sales…"), silent=True)
+        try:
+            evs, _ = self.sea.events(f"/events/collection/{slug}", [("event_type", "sale"), ("limit", 200)], pages=10)
+        except ApiError as e:
+            return T(f"Δεν τα κατάφερα ({esc(e)}).", f"Did not work ({esc(e)}).")
+        rows = find_flippers(evs, self.prices, self.budget)[:5]
+        if not rows:
+            return T(f"Σε {len(evs)} πωλήσεις δεν βρήκα κανέναν που να κερδίζει συχνά αγοράζοντας έως {money(self.budget)}. Δοκίμασε άλλη συλλογή.",
+                     f"In {len(evs)} sales I found nobody who wins often buying up to {money(self.budget)}. Try another collection.")
+        out = [f"<b>{esc(slug)}</b>: {len(evs)} " + T("πωλήσεις", "sales")]
+        for r in rows:
+            out.append(f'\n<a href="https://opensea.io/{r["address"]}">{r["address"][:8]}…</a> '
+                       f'+{money(r["profit"])}, ' + T(f'{r["wins"]} στις {r["flips"]} με κέρδος, αγοράζει κοντά στα {money(r["median"])}, κρατάει ακόμη {r["open"]}',
+                                                       f'{r["wins"]} of {r["flips"]} in profit, buys around {money(r["median"])}, still holds {r["open"]}') + f'\n<code>/add {r["address"]}</code>')
+        out.append(T("\nΠριν τα fees, με σημερινή τιμή ETH. Δες το προφίλ πριν τον προσθέσεις.", "\nBefore fees, at today's ETH price. Check the profile before adding."))
+        return "\n".join(out)
+
+    def c_rate(self, arg):
+        names = arg.replace(",", " ").split()[:10]
+        if not names:
+            return T("Γράψε: /rate όνομα1 όνομα2 (έως 10 τη φορά)", "Type: /rate name1 name2 (up to 10)")
+        self.tg.send(T(f"🔎 Κοιτάω {len(names)}, θέλει λίγα λεπτά…", f"🔎 Rating {len(names)}, takes a few minutes…"), silent=True)
+        out, since = [], int(time.time()) - 90 * 86400
+        for raw in names:
+            name = raw.rstrip("/").split("/")[-1]
+            try:
+                addr, user = self.sea.resolve(name)
+                if not ADDR.match(addr):
+                    raise ApiError(0, T("όχι διεύθυνση 0x", "not a 0x address"))
+                evs = []
+                for chain in CHAINS:
+                    evs += self.sea.events(f"/events/accounts/{addr}", [
+                        ("chain", chain), ("event_type", "sale"), ("after", since), ("limit", 200)], pages=3)[0]
+                try:
+                    x = self.sea.x_handle(addr)
+                except ApiError:
+                    x = None
+            except ApiError as e:
+                out.append((-1e9, f"❔ {esc(name)}: {esc(e)}"))
+                continue
+            flips, still = match_flips(evs, addr, self.prices)
+            link = f'<a href="https://opensea.io/{addr}">{esc(user or name)}</a>' + (
+                f' (<a href="https://x.com/{x}">X</a>)' if x else "")
+            if len(flips) < 5:
+                out.append((-1e8, T(f"➖ {link}: μόνο {len(flips)} αγοραπωλησίες, λίγες για συμπέρασμα", f"➖ {link}: only {len(flips)} trades, too few to judge")))
+                continue
+            wins, profit = sum(b < s for b, s in flips), sum(s - b for b, s in flips)
+            med = statistics.median(b for b, _ in flips)
+            good = profit > 0 and wins / len(flips) >= .55
+            mark = "⭐" if good and med <= self.budget else "💰" if good else "❌"
+            sign = "+" if profit >= 0 else "-"
+            out.append((profit if good else profit - 1e6,
+                        f"{mark} {link}: {sign}{money(abs(profit))}, " + T(f"{wins} στις {len(flips)} με κέρδος, αγοράζει κοντά στα {money(med)}, κρατάει ακόμη {still}",
+                                f"{wins} of {len(flips)} in profit, buys around {money(med)}, still holds {still}")))
+        out.sort(key=lambda t: -t[0])
+        return ("\n".join(t for _, t in out) + "\n\n" + T("⭐ κερδίζει με ποσά σαν τα δικά σου · 💰 κερδίζει αλλά με ακριβά · ❌ δεν κερδίζει\n90 μέρες, πριν τα fees. Όσα κρατάει ακόμη δεν μετράνε σαν χασούρα.",
+                "⭐ wins in my budget · 💰 wins but expensive · ❌ does not win\n90 days, before fees. Unsold items are not counted as losses."))
+
+    def c_me(self, arg):
+        if arg:
+            name = arg.split()[0].rstrip("/").split("/")[-1]
+            try:
+                self.sea.resolve(name)
+            except ApiError as e:
+                return T(f"Δεν το βρήκα ({esc(e)}).", f"Not found ({esc(e)}).")
+            self.db.set("me", name)
+            self.db.set("mine_at", 0)
+            return T(f"🙋 Εντάξει, εσύ είσαι η {esc(name)}. Διαβάζω τι έχεις σε λίγα λεπτά.", f"🙋 OK, you are {esc(name)}. Reading what you hold in a few minutes.")
+        me = esc(self.db.setting("me", ME))
+        if not me:
+            self.waiting = "/me"
+            return T("Στείλε μου το όνομά σου στο OpenSea ή τη διεύθυνση 0x, για να βλέπω τι έχεις.", "Send me your OpenSea name or 0x address, so I can see what you hold.")
+        kinds, total = self.db.q("SELECT COUNT(*), COALESCE(SUM(n),0) FROM mine")[0]
+        if not total:
+            return T(f"🙋 {OWNER}, σε ξέρω ως {me} στο OpenSea, αλλά δεν έχω διαβάσει ακόμη τι έχεις. Δοκίμασε σε λίγα λεπτά.",
+                     f"🙋 {OWNER}, I know you as {me} on OpenSea but have not read your NFTs yet. Try in a few minutes.")
+        wallets = len([w for w in (self.db.setting("my_wallets") or "").split(",") if w])
+        out = [T(f"🙋 <b>{OWNER}, αυτά είναι τα δικά σου</b>", f"🙋 <b>{OWNER}'s NFTs</b>"),
+               T(f"Προφίλ {me}: {total} NFT σε {kinds} συλλογές, από {wallets} wallets", f"Profile {me}: {total} NFTs in {kinds} collections, from {wallets} wallets")]
+        rows = self.db.q("SELECT m.slug, m.n, f.usd FROM mine m JOIN floors f ON f.slug=m.slug ORDER BY f.usd*m.n DESC")
+        if rows:
+            worth = money(sum(n * (usd or 0) for _, n, usd in rows))
+            out.append(T(f"Αξία περίπου {worth}, αν πουλιόταν το καθένα στη φθηνότερη τιμή του", f"Worth about {worth} at the lowest asking prices"))
+            if len(rows) < kinds:
+                out.append(T(f"(έχω δει τιμές σε {len(rows)} από τις {kinds}, συνεχίζω)", f"(prices for {len(rows)} of {kinds} so far)"))
+            out += ["", T("<b>Τα πιο ακριβά σου</b>", "<b>Most valuable</b>")]
+            out += [f"• {coll_link(g)} ×{n}: {money(usd)}" + (T(" το ένα", " each") if n > 1 else "") for g, n, usd in rows[:6] if usd]
+        since, moves = int(time.time()) - WINDOW, []
+        for slug, chain in self.db.q("SELECT DISTINCT e.slug, e.chain FROM events e JOIN mine m ON m.slug=e.slug "
+                                     "WHERE e.ts>=? AND e.kind IN ('buy','sell')", (since,)):
+            buy, sell = self.people(chain, slug, "buy"), self.people(chain, slug, "sell")
+            moves.append((sell, buy, f"• {coll_link(slug)}: " + ", ".join(
+                ([T(f"αγοράζουν {buy}", f"{buy} buying")] if buy else []) + ([T(f"⚠️ πουλάνε {sell}", f"⚠️ {sell} selling")] if sell else []))))
+        out += ["", T("<b>Τι κάνουν οι traders σου σε όσα έχεις (3 μέρες)</b>", "<b>What my traders do with what I hold (3 days)</b>")]
+        out += [t for _, _, t in sorted(moves, reverse=True)[:8]] or [T("Τίποτα. Αν κάποιος πουλήσει, θα χτυπήσω.", "Nothing. If one sells, I will ping you.")]
+        return "\n".join(out + ["", T("<b>Οι αγορές σου</b>", "<b>My trades</b>")] + self.my_result())
+
+    def c_sound(self, arg):
+        if arg not in ("all", "signals"):
+            return T("Γράψε /sound all ή /sound signals", "Type /sound all or /sound signals")
+        self.db.set("sound", arg)
+        return T("🔔 Θα χτυπάω σε όλα", "🔔 Sound on everything") if arg == "all" else T("🔕 Θα χτυπάω μόνο στα δυνατά, τα άλλα έρχονται αθόρυβα", "🔕 Sound only on strong signals, the rest arrive silently")
+
+    def c_budget(self, arg):
+        try:
+            v = float(arg.replace("$", "").replace(",", "."))
+            if not 0 < v < 1e6:
+                raise ValueError
+        except ValueError:
+            return T(f"Δεν κατάλαβα το ποσό. Τώρα είναι {money(self.budget)}.", f"Did not get the amount. It is {money(self.budget)} now.")
+        self.db.set("budget", v)
+        return T(f"👛 Εντάξει, σου δείχνω πράγματα έως {money(v)}", f"👛 OK, showing things up to {money(v)}")
+
+    def c_pause(self, arg):
+        try:
+            hours = float(arg.replace(",", ".")) if arg else 3
+            if not 0 < hours <= 72:
+                raise ValueError
+        except ValueError:
+            return T("Γράψε /pause 3 (ώρες, έως 72)", "Type /pause 3 (hours, up to 72)")
+        until = time.time() + hours * 3600
+        self.db.set("pause", until)
+        when = time.strftime("%d/%m %H:%M", time.localtime(until))
+        return T(f"⏸ Σταμάτησα ως τις {when}. Ό,τι γίνει στο μεταξύ θα το δω μετά. Για πιο νωρίς, πάτα ▶️ Συνέχισε.",
+                 f"⏸ Paused until {when}. I will catch up afterwards. Tap ▶️ Resume to start sooner.")
+
+    def c_resume(self, _):
+        self.db.set("pause", 0)
+        return T("▶️ Συνεχίζω, ξανακοιτάω σε λίγα λεπτά.", "▶️ Back on, next check in a few minutes.")
+
+    def c_status(self, _):
+        if self.paused():
+            head = T("⏸ Είμαι σε παύση. Πάτα ▶️ Συνέχισε.", "⏸ Paused. Tap ▶️ Resume.")
+        elif self.errors:
+            head = T("⚠️ Κάτι δεν απαντάει: ", "⚠️ Something is not answering: ") + esc("; ".join(self.errors[:5]))
+        elif self.last_ok:
+            head = T("✅ Δουλεύω κανονικά. Κοίταξα ", "✅ Working fine. Last check ") + ago(self.last_ok) + "."
+        else:
+            head = T("⏳ Κάνω τον πρώτο έλεγχο, θέλει λίγη ώρα.", "⏳ Doing the first check, takes a while.")
+        if getattr(self.sea, "hold", 0) > time.time():
+            head += T("\n🐢 Πάω πιο αργά τώρα, για να μη χτυπήσω στο όριο του OpenSea.", "\n🐢 Going slower now to stay under the OpenSea limit.")
+        return head + "\n" + T(f"Βλέπω {len(self.wallets())} wallets σε {len(CHAINS)} αλυσίδες.", f"Watching {len(self.wallets())} wallets on {len(CHAINS)} chains.")
+
+    def c_check(self, _):
+        """Real calls, one of each kind. Says what each part answered."""
+        out, seen, slug = [], 0, None
+
+        def step(name, fn):
+            try:
+                ok, note = fn()
+            except ApiError as e:
+                ok, note = False, str(e) + (T(", το key δεν ισχύει ή έληξε", ", invalid or expired key") if e.status in (401, 403) else "")
+            except Exception as e:
+                log.exception("check")
+                ok, note = False, T("απρόσμενη απάντηση: ", "unexpected answer: ") + type(e).__name__
+            out.append(f"{'✅' if ok else '❌'} {name}: {esc(note)}")
+            return ok
+
+        me, who = self.db.setting("me", ME), {}
+
+        def profile():
+            who["me"] = self.sea.resolve(me)[0] if me else self.sea.stats("boredapeyachtclub") and ""
+            if not me:
+                return True, T("απαντάει", "answers")
+            return bool(ADDR.match(who["me"])), T(f"βρήκα το προφίλ {me}", f"found profile {me}")
+
+        def boss():
+            ws = self.wallets()
+            who["him"], label = ws[0] if ws else (self.sea.resolve(SEED[0][0])[0], SEED[0][0])
+            return True, f"{label}, {len(self.sea.linked(who['him']))} " + T("δημόσια wallets", "public wallets")
+
+        def moves(chain):
+            nonlocal seen, slug
+            evs, _ = self.sea.events(f"/events/accounts/{who['him']}", [
+                ("chain", chain), ("event_type", "sale"), ("event_type", "mint"), ("event_type", "transfer"),
+                ("event_type", "listing"), ("limit", 50)], pages=1)
+            good = 0
+            for ev in evs:
+                nft = ev.get("nft") or ev.get("asset") or {}
+                kind = ev.get("order_type") if ev.get("event_type") == "order" else ev.get("event_type")
+                if kind in ("sale", "mint", "transfer", "listing") and nft.get("collection") and ev.get("event_timestamp"):
+                    good, slug = good + 1, slug or nft["collection"]
+            seen += len(evs)
+            return good >= len(evs) * .8, T(f"{len(evs)} κινήσεις, κατάλαβα {good}", f"{len(evs)} events, understood {good}")
+
+        def swaps():
+            a = self.sea.swaps(who["him"])
+            return True, T(f"{len(a)} ανταλλαγές token", f"{len(a)} token swaps")
+
+        def floor():
+            f, sym, day = self.sea.stats(slug)
+            return True, f"{slug}, floor {f:g} {sym}, {day} " + T("πωλήσεις 24ώρου", "sales in 24h")
+
+        def nfts():
+            return True, str(sum(self.sea.holdings("ethereum", who["me"]).values())) + T(" NFT σου στο ethereum", " of my NFTs on ethereum")
+
+        def price():
+            p = self.prices.usd(1, "ETH")
+            return bool(p), f"ETH {money(p)}"
+
+        if step("OpenSea key", profile):
+            if me:
+                step(T("Τα NFT σου", "My NFTs"), nfts)
+            if (self.wallets() or SEED) and step("Trader", boss):
+                for chain in CHAINS:
+                    step(T("Κινήσεις ", "Activity ") + chain, lambda: moves(chain))
+                step("Tokens", swaps)
+                if slug:
+                    step("Floor", floor)
+        step(T("Τιμές", "Prices"), price)
+        bad = sum(t.startswith("❌") for t in out)
+        end = (T(f"⚠️ {bad} θέλουν διόρθωση. Δες το log.", f"⚠️ {bad} need fixing, see the log.") if bad else
+               T("Όλα απαντάνε σωστά.", "Everything works.") if seen or not (self.wallets() or SEED) else T("⚠️ Απαντάνε όλα, αλλά δεν ήρθε καμία κίνηση για να ελέγξω ότι τις διαβάζω.", "⚠️ All answer, but there was no activity to test reading."))
+        return T("<b>Έλεγχος</b>\n", "<b>Check</b>\n") + "\n".join(out) + "\n\n" + end
+
+    def c_test(self, _):
+        return T("🚨 <b>Δοκιμή</b>\nΑν το άκουσες, οι ειδοποιήσεις δουλεύουν.", "🚨 <b>Test</b>\nIf you heard this, alerts work.")
+
+    def commands(self):
+        offset = None
+        while True:
+            try:
+                ups = self.updates(offset)
+                for u in ups or []:
+                    offset = u["update_id"] + 1
+                    m = u.get("message") or {}
+                    # Answers only in your own chat.
+                    if str((m.get("chat") or {}).get("id")) != self.tg.chat or not m.get("text"):
+                        continue
+                    try:
+                        self.tg.send(self.handle(m["text"]), kb=self.keyboard())
+                    except Exception:
+                        log.exception("command")
+                        self.tg.send(T("Κάτι στράβωσε, δοκίμασε ξανά.", "Something went wrong, try again."))
+                if ups is None:
+                    time.sleep(5)
+            except Exception:
+                log.exception("commands")
+                time.sleep(5)
+
+    def updates(self, offset):
+        try:
+            r = requests.post(self.tg.base + "getUpdates", timeout=60,
+                              json={"offset": offset, "timeout": 45, "allowed_updates": ["message"]})
+            body = r.json()
+        except (requests.RequestException, ValueError) as e:
+            log.warning("getUpdates: %s", type(e).__name__)
+            return None
+        if not body.get("ok"):
+            log.warning("getUpdates: %s", body.get("description"))
+            return None
+        return body["result"]
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    missing = [k for k in ("TELEGRAM_TOKEN", "CHAT_ID", "OPENSEA_API_KEY") if not os.getenv(k)]
+    if missing:
+        raise SystemExit("Missing from .env: " + ", ".join(missing))
+    bot = Bot(OpenSea(os.environ["OPENSEA_API_KEY"]), Telegram(os.environ["TELEGRAM_TOKEN"], os.environ["CHAT_ID"]),
+              Store(os.path.join(HERE, "watch.db")), Prices())
+    if "--check" in sys.argv:       # setup.sh calls this before starting the service
+        logging.disable(logging.CRITICAL)
+        if not bot.tg.send(T("Το Telegram συνδέθηκε. Ελέγχω και το OpenSea…", "Telegram connected. Checking OpenSea…")):
+            raise SystemExit("❌ Telegram: wrong token or chat ID, or you have not pressed Start in the bot.")
+        report = bot.c_check("")
+        bot.tg.send(report)
+        print(html.unescape(re.sub(r"<[^>]+>", "", report)))
+        raise SystemExit(1 if "❌ OpenSea key" in report else 0)
+    bot.hello()
+    threading.Thread(target=bot.commands, daemon=True).start()
+    bot.watch()
+
+
+if __name__ == "__main__":
+    main()
