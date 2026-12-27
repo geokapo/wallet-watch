@@ -266,8 +266,10 @@ class Telegram:
         return None
 
     def send(self, text, silent=False, kb=None):
-        if len(text) > 4000:        # cut at a line break, so no link is left half
-            text = text[:4000].rsplit("\n", 1)[0]
+        if len(text) > 4000:        # too long: sent in parts, cut at a line break so no link is left half
+            cut = text.rfind("\n", 0, 4000)
+            cut = cut if cut > 0 else 4000
+            return self.send(text[:cut], silent, kb) and self.send(text[cut:].strip("\n"), silent, kb)
         data = dict(chat_id=self.chat, disable_notification=silent, link_preview_options={"is_disabled": True})
         if kb:
             data["reply_markup"] = kb
@@ -376,7 +378,7 @@ def parse(ev, wallet, chain, prices):
 
 def ago(ts):
     m = max(0, int((time.time() - ts) / 60))
-    return T(f"πριν {m} λεπτά", f"{m} min ago") if m < 90 else T(f"πριν {m / 60:.0f} ώρες", f"{m / 60:.0f} hours ago")
+    return T("πριν 1 λεπτό" if m == 1 else f"πριν {m} λεπτά", f"{m} min ago") if m < 90 else T(f"πριν {m / 60:.0f} ώρες", f"{m / 60:.0f} hours ago")
 
 
 def money(usd):
@@ -552,6 +554,9 @@ class Bot:
                 loud = True
                 lines.insert(0, T(f"🔥 <b>{agree[1]} από τους traders σου αγοράζουν το ίδιο</b>", f"🔥 <b>{agree[1]} of my traders are buying this</b>") if kind == "buy" else
                              T(f"🚨 <b>{agree[1]} από τους traders σου πουλάνε το ίδιο</b>", f"🚨 <b>{agree[1]} of my traders are selling this</b>"))
+                others = self.doers(chain, slug, kind, skip=wallet)
+                if others:
+                    lines += ["", T("<b>Οι άλλοι:</b>", "<b>The others:</b>")] + others
         if kind == "buy":
             lines += self.advice(wallet, chain, slug, total / n if known and total else None, fl, sales, info,
                                  agree[1] if agree else self.people(chain, slug, "buy", wallet), sweep)
@@ -602,6 +607,20 @@ class Bot:
                          (kind, slug, chain, int(time.time()) - WINDOW))
         me = self.db.q("SELECT COALESCE(grp, address) FROM wallets WHERE address=?", (plus,)) if plus else []
         return len({x[0] for x in rows} | {x[0] for x in me})
+
+    def doers(self, chain, slug, kind, skip=None):
+        """Who made this move in 72 hours: name, how many, average price and when."""
+        rows = self.db.q("SELECT MIN(w.address), MIN(w.label), SUM(e.qty), SUM(e.usd), COUNT(*)-COUNT(e.usd), MAX(e.ts) "
+                         "FROM events e JOIN wallets w ON w.address=e.address WHERE e.kind=? AND e.slug=? AND e.chain=? AND e.ts>=? "
+                         "AND COALESCE(w.grp, w.address) IS NOT (SELECT COALESCE(grp, address) FROM wallets WHERE address=?) "
+                         "GROUP BY COALESCE(w.grp, w.address) ORDER BY MAX(e.ts) DESC",
+                         (kind, slug, chain, int(time.time()) - WINDOW, skip or ""))
+        out = []
+        for addr, label, n, usd, unknown, ts in rows[:5]:
+            did = T(f"αγόρασε {n}", f"bought {n}") if kind == "buy" else T(f"πούλησε {n}", f"sold {n}")
+            price = "" if unknown or not n else T(" για ", " for ") + money(usd / n) + (T(" το ένα", " each") if n > 1 else "")
+            out.append(f"{'🟢' if kind == 'buy' else '🔴'} {self.who(addr, label)} {did}{price}, {ago(ts)}")
+        return out
 
     def record(self, wallet):
         """Of the round trips we saw from this person: (won, total)."""
@@ -688,6 +707,7 @@ class Bot:
             out.append(f"<b>{len(out) + 1}. {coll_link(slug)}</b> ({esc(chain)})\n{who} " + T(f"{n} αγορές σε 3 μέρες.", f"{n} buys in 3 days.")
                        + "\n" + T(f"Το φθηνότερο κάνει {money(fl)}.", f"Cheapest one is {money(fl)}.")
                        + (T(f" Πουλήθηκαν {sales:,.0f} το τελευταίο 24ωρο.", f" {sales:,.0f} sold in the last 24h.") if sales is not None else "")
+                       + "".join("\n   " + x for x in self.doers(chain, slug, "buy") + self.doers(chain, slug, "sell"))
                        + f"\n{verdict}" + (T(f"\n📌 Έχεις ήδη {mine[0][0]}.", f"\n📌 I already hold {mine[0][0]}.") if mine else ""))
             if len(out) == 5:
                 break
@@ -1320,8 +1340,8 @@ class Bot:
         for slug, chain in self.db.q("SELECT DISTINCT e.slug, e.chain FROM events e JOIN mine m ON m.slug=e.slug "
                                      "WHERE e.ts>=? AND e.kind IN ('buy','sell')", (since,)):
             buy, sell = self.people(chain, slug, "buy"), self.people(chain, slug, "sell")
-            moves.append((sell, buy, f"• {coll_link(slug)}: " + ", ".join(
-                ([T(f"αγοράζουν {buy}", f"{buy} buying")] if buy else []) + ([T(f"⚠️ πουλάνε {sell}", f"⚠️ {sell} selling")] if sell else []))))
+            moves.append((sell, buy, "\n   ".join([("⚠️ " if sell else "• ") + coll_link(slug)]
+                                                   + self.doers(chain, slug, "sell") + self.doers(chain, slug, "buy"))))
         out += ["", T("<b>Τι κάνουν οι traders σου σε όσα έχεις (3 μέρες)</b>", "<b>What my traders do with what I hold (3 days)</b>")]
         out += [t for _, _, t in sorted(moves, reverse=True)[:8]] or [T("Τίποτα. Αν κάποιος πουλήσει, θα χτυπήσω.", "Nothing. If one sells, I will ping you.")]
         return "\n".join(out + ["", T("<b>Οι αγορές σου</b>", "<b>My trades</b>")] + self.my_result())
