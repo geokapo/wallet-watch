@@ -533,6 +533,17 @@ class Bot:
             self.db.q("INSERT OR REPLACE INTO cursors VALUES(?,?,?)", (wallet, chain, now))
 
     def alert(self, label, chain, kind, slug, evs):
+        low = None
+        if kind == "list":      # asking over twice the cheapest: in no hurry to leave, not news
+            try:
+                floor, sym, _ = self.sea.stats(slug)
+                low = self.prices.usd(floor, sym)
+            except ApiError as e:
+                log.warning("floor %s: %s", slug, e)
+            if low:
+                evs = [e for e in evs if e["usd"] is None or e["usd"] / e["qty"] <= 2 * low]
+            if not evs:
+                return True
         wallet, n = evs[0]["address"], sum(e["qty"] for e in evs)
         known = all(e["usd"] is not None for e in evs)
         total = sum(e["usd"] for e in evs) if known else None
@@ -544,6 +555,8 @@ class Bot:
             each = T(" το ένα", " each") if n > 1 else ""
             lines.append({"buy": T("Πλήρωσε", "Paid"), "sell": T("Το έδωσε", "Sold for"), "list": T("Ζητάει", "Asking")}[kind]
                          + f": {money(total / n)}{each}")
+        if low:
+            lines.append(T("Το φθηνότερο τώρα", "Cheapest now") + f": {money(low)}")
         sweep, fl, sales, info = False, None, None, {}
         if kind == "buy":
             try:
@@ -593,9 +606,11 @@ class Bot:
                                  agree[1] if agree else self.people(chain, slug, "buy", wallet), sweep)
         mine = self.db.q("SELECT n FROM mine WHERE slug=?", (slug,))
         if mine and kind != "mint":
-            lines += ["", T(f"📌 <b>{OWNER}, έχεις κι εσύ {mine[0][0]}.</b>", f"📌 <b>{OWNER}, you hold {mine[0][0]} too.</b>") + (
-                T(" Δες αν θέλεις να πουλήσεις πριν πέσει η τιμή.", " Check if you want to sell before the price drops.") if kind in ("sell", "list") else "")]
-            loud = loud or kind in ("sell", "list")
+            # Advice only when many people or many items are leaving, not for a single one.
+            leaving = (kind == "list" and n >= SWEEP) or (kind == "sell" and self.people(chain, slug, "sell", wallet) >= 2)
+            lines += ["", T(f"📌 {OWNER}, έχεις κι εσύ {mine[0][0]}.", f"📌 {OWNER}, you hold {mine[0][0]} too.") + (
+                T(" <b>Φεύγουν, κοίτα αν θέλεις να πουλήσεις.</b>", " <b>They are leaving, check if you want to sell.</b>") if leaving else "")]
+            loud = loud or leaving
         ok = self.tg.send("\n".join(lines), silent=not loud and (
             kind == "mint" or self.db.setting("sound", "signals") != "all"))
         if ok and kind == "buy" and fl:
