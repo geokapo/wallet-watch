@@ -18,13 +18,22 @@ It only reads public data. It has no private keys and cannot buy, sell or move a
 
 ## What you need
 
-- A Raspberry Pi, or any Debian or Ubuntu machine that stays on
+- A Raspberry Pi, or any old computer with Linux that stays on (see below)
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 - An [OpenSea API key](https://docs.opensea.io/reference/api-keys)
 
+## No Raspberry Pi?
+
+An old laptop or desktop works too. The bot needs very little power.
+
+- **Debian 11+, Ubuntu 22.04+, Linux Mint 21+, Raspberry Pi OS:** use the install steps below as they are
+- **Fedora, Arch and others:** `setup.sh` will not work, because it uses `apt`. Install Python 3.9 or newer and `requests`, copy `.env.example` to `.env`, fill it in, then run `python3 wallet_watch_bot.py`
+
+So far it has run on a real Raspberry Pi 3 B+. If you try it on something else, open an issue and tell me how it went.
+
 ## Install
 
-On the Pi, run these three lines:
+On the Pi or your Linux machine, run these three lines:
 
 ```
 git clone https://github.com/geokapo/wallet-watch.git
