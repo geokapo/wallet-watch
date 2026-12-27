@@ -498,7 +498,16 @@ class Bot:
         def tx_token(e):
             return e["tx"], e["token"]
         sold = set()
+        known_tx = {ev.get("transaction") for ev in raw if ev.get("event_type") == "sale"}
+        people = {a for (a,) in self.db.q("SELECT address FROM wallets WHERE COALESCE(grp, address)="
+                                          "(SELECT COALESCE(grp, address) FROM wallets WHERE address=?)", (wallet,))}
         for ev in raw:
+            # Left the wallet with no sale listed: look at the NFT itself in case it was sold.
+            if (not first and ev.get("event_type") == "transfer" and (ev.get("from_address") or "").lower() == wallet
+                    and ev.get("transaction") not in known_tx):
+                if self.db.q("SELECT 1 FROM events WHERE address=? AND kind='sell' AND tx=? LIMIT 1", (wallet, ev.get("transaction"))):
+                    continue
+                ev = self.sale_behind(ev, wallet, chain, people) or ev
             e = parse(ev, wallet, chain, self.prices)
             if e and not self.db.q("SELECT 1 FROM events WHERE id=?", (e["id"],)):
                 fresh[e["id"]] = e
@@ -533,17 +542,13 @@ class Bot:
             self.db.q("INSERT OR REPLACE INTO cursors VALUES(?,?,?)", (wallet, chain, now))
 
     def alert(self, label, chain, kind, slug, evs):
-        low = None
-        if kind == "list":      # asking over twice the cheapest: in no hurry to leave, not news
+        low, high = None, False
+        if kind == "list":
             try:
                 floor, sym, _ = self.sea.stats(slug)
                 low = self.prices.usd(floor, sym)
             except ApiError as e:
                 log.warning("floor %s: %s", slug, e)
-            if low:
-                evs = [e for e in evs if e["usd"] is None or e["usd"] / e["qty"] <= 2 * low]
-            if not evs:
-                return True
         wallet, n = evs[0]["address"], sum(e["qty"] for e in evs)
         known = all(e["usd"] is not None for e in evs)
         total = sum(e["usd"] for e in evs) if known else None
@@ -557,6 +562,10 @@ class Bot:
                          + f": {money(total / n)}{each}")
         if low:
             lines.append(T("Το φθηνότερο τώρα", "Cheapest now") + f": {money(low)}")
+            # Asking over twice that: worth telling, but not a sign of leaving.
+            high = known and total / n > 2 * low
+            if high:
+                lines.append(T(f"😌 Ζητάει {total / n / low:.0f} φορές το φθηνότερο, δεν δείχνει να βιάζεται.", f"😌 Asking {total / n / low:.0f}x that, in no hurry to sell."))
         sweep, fl, sales, info = False, None, None, {}
         if kind == "buy":
             try:
@@ -588,7 +597,7 @@ class Bot:
                 lines.append(T(f"📈 Κέρδισε {amount} από όταν το αγόρασε", f"📈 Made {amount} since buying") if gain >= 0 else
                              T(f"📉 Έχασε {amount} από όταν το αγόρασε", f"📉 Lost {amount} since buying"))
         loud = sweep
-        if kind == "list" and n >= SWEEP:
+        if kind == "list" and n >= SWEEP and not high:
             loud = True
             lines.insert(0, T(f"⚠️ <b>Ίσως φεύγει από τη συλλογή:</b> έβαλε {n} μαζί προς πώληση", f"⚠️ <b>May be getting out:</b> listed {n} at once"))
         agree = None
@@ -607,10 +616,10 @@ class Bot:
         mine = self.db.q("SELECT n FROM mine WHERE slug=?", (slug,))
         if mine and kind != "mint":
             # Advice only when many people or many items are leaving, not for a single one.
-            leaving = (kind == "list" and n >= SWEEP) or (kind == "sell" and self.people(chain, slug, "sell", wallet) >= 2)
+            leaving = (kind == "list" and n >= SWEEP and not high) or (kind == "sell" and self.people(chain, slug, "sell", wallet) >= 2)
             lines += ["", T(f"📌 {OWNER}, έχεις κι εσύ {mine[0][0]}.", f"📌 {OWNER}, you hold {mine[0][0]} too.") + (
                 T(" <b>Φεύγουν, κοίτα αν θέλεις να πουλήσεις.</b>", " <b>They are leaving, check if you want to sell.</b>") if leaving else "")]
-            loud = loud or leaving
+            loud = loud or leaving or kind == "sell"
         ok = self.tg.send("\n".join(lines), silent=not loud and (
             kind == "mint" or self.db.setting("sound", "signals") != "all"))
         if ok and kind == "buy" and fl:
