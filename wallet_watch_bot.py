@@ -74,6 +74,10 @@ DIGEST_HOUR = 19
 MY_CHAINS = CHAINS + [c for c in ("monad",) if c not in CHAINS]   # your own NFTs are also read here
 MOVE = .30              # how much the price of something you hold must move
 
+# Open explorers, no key needed: who made the contract.
+EXPLORERS = {"ethereum": "https://eth.blockscout.com", "base": "https://base.blockscout.com",
+             "ink": "https://explorer.inkonchain.com", "robinhood": "https://robinhoodchain.blockscout.com"}
+
 STABLE = {"USDC", "USDG", "USDT", "USDC.E", "USDT0", "DAI"}
 COINS = {"ETH": "ethereum", "WETH": "ethereum", "APE": "apecoin", "WAPE": "apecoin",
          "MON": "monad", "WMON": "monad", "HYPE": "hyperliquid", "WHYPE": "hyperliquid",
@@ -1345,6 +1349,81 @@ class Bot:
                                   f"\n\nIf all are accepted you pay <b>{total}</b>. Cancel on OpenSea, not here.")
 
     # ---------- worth it? ----------
+    def explore(self, chain, path, params=None):
+        try:
+            got = requests.get(EXPLORERS[chain] + path, params=params, timeout=20)
+            return got.json() if got.status_code == 200 else {}
+        except (requests.RequestException, ValueError, KeyError) as e:
+            log.warning("explorer %s: %s", chain, type(e).__name__)
+            return {}
+
+    def dev(self, chain, contract, slug, owner):
+        """Who made it: wallet age, other contracts, what they hold and sold. Only what is visible on chain."""
+        facts, good, bad, score = [], [], [], 0
+        page = self.explore(chain, f"/api/v2/addresses/{contract}") if chain in EXPLORERS and contract else {}
+        made = page.get("creation_transaction_hash")
+        # If a factory made it (e.g. OpenSea Studio), the dev is whoever signed the transaction.
+        who = ((self.explore(chain, f"/api/v2/transactions/{made}").get("from") or {}).get("hash") if made else None) or page.get("creator_address_hash") or owner or ""
+        who = who.lower()
+        if page.get("is_scam"):
+            bad.append(T("ο explorer το έχει σημειώσει ως scam", "the explorer flags it as a scam")); score -= 5
+        if page and page.get("is_verified"):
+            good.append(T("ο κώδικας του contract είναι ανοιχτός, μπορεί να τον διαβάσει όποιος θέλει", "the contract code is public, anyone can read it"))
+        elif page:
+            bad.append(T("ο κώδικας του contract είναι κρυφός", "the contract code is hidden")); score -= 1
+        if not ADDR.match(who):
+            return None, [T("Δεν βρήκα ποιος το έφτιαξε.", "Could not find who made it.")], good, bad, score
+        name = ""
+        try:
+            a = self.sea.get(f"/accounts/{who}")
+            name = a.get("username") or ""
+            handles = [x.get("username") for x in a.get("social_media_accounts") or [] if (x.get("platform") or "").lower() in ("twitter", "x") and x.get("username")]
+            if handles:
+                facts.append(T("Δηλώνει X: ", "Says X is: ") + f'<a href="https://x.com/{esc(handles[0].lstrip("@"))}">@{esc(handles[0].lstrip("@"))}</a>')
+        except ApiError:
+            pass
+        facts.insert(0, f'Wallet: <a href="https://opensea.io/{who}">{esc(name or who[:8] + "…")}</a>')
+        q = {"module": "account", "action": "txlist", "address": who, "sort": "asc", "page": 1}
+        here = self.explore(chain, "/api", {**q, "offset": 50}).get("result") or [] if chain in EXPLORERS else []
+        first = [int(x["timeStamp"]) for net in EXPLORERS for x in ((here if net == chain else self.explore(net, "/api", {**q, "offset": 1}).get("result")) or [])[:1] if str(x.get("timeStamp") or "").isdigit()]
+        if first:
+            days = int((time.time() - min(first)) / 86400)
+            if days < 30:
+                bad.append(T(f"ο dev έχει ολοκαίνουργιο wallet ({days} ημερών), δεν φαίνεται τι έκανε πριν", f"the dev uses a brand new wallet ({days} days), no visible past")); score -= 1
+            else:
+                facts.append(T(f"Το wallet του υπάρχει {days} μέρες", f"Their wallet is {days} days old"))
+                if days > 365:
+                    good.append(T("ο dev έχει wallet με ιστορία πάνω από χρόνο", "the dev's wallet has over a year of history")); score += 1
+        others = {(x.get("contractAddress") or "").lower() for x in here} - {"", (contract or "").lower()}
+        if others:
+            facts.append(T(f"Έχει φτιάξει κι άλλα {len(others)} contracts στην ίδια αλυσίδα", f"Made {len(others)} more contracts on this chain"))
+        try:
+            own = self.sea.get(f"/collections/{slug}/holders", [("owned_by", who), ("limit", 1)]).get("holders") or []
+            n = sum(int(h.get("quantity") or 0) for h in own if (h.get("address") or "").lower() == who)
+            facts.append(T(f"Κρατάει ο ίδιος {n}", f"Holds {n} themselves"))
+        except ApiError:
+            pass
+        try:
+            sold = [e for e in self.sea.events(f"/events/accounts/{who}", [("chain", chain), ("collection", slug), ("event_type", "sale"), ("limit", 200)], pages=1)[0]
+                    if (e.get("seller") or "").lower() == who and (e.get("nft") or {}).get("collection") == slug]
+            if sold:
+                usd = sum(self.prices.usd(*payment(e)) or 0 for e in sold)
+                facts.append(T(f"Έχει πουλήσει {len(sold)} για {money(usd)}", f"Has sold {len(sold)} for {money(usd)}"))
+                if len(sold) >= 5:
+                    bad.append(T("ο dev πουλάει τα δικά του", "the dev is selling their own")); score -= 1
+        except ApiError:
+            pass
+        return who, facts, good, bad, score
+
+    def ask_grok(self, slug, x, who):
+        """X cannot be read by a bot for free. Grok sees it, so the question is handed over ready."""
+        text = (f"Research this NFT project before I decide. X account: @{x}. " if x else "Research this NFT project before I decide. ") + (
+            f"Collection: https://opensea.io/collection/{slug} . " + (f"Creator wallet: {who} . " if who else "")
+            + "Search X and answer short and in plain words: 1) When was the account made, how many followers, do the replies look like real people or bots? "
+              "2) Who is behind it, what did they build before, any rug or scam complaints? 3) What did they post the last 7 days: token, staking, promises, dates? "
+              "4) What do others say, good and bad? 5) Red flags. Link the posts you used and say what you could not verify. Do not tell me to buy or sell. ")
+        return "https://grok.com/?q=" + requests.utils.quote(text + T("Answer in Greek.", "Answer in English."), safe="")
+
     def find_slug(self, arg):
         arg = arg.split()[0].split("?")[0].rstrip("/")
         m = re.search(r"/(?:item|assets)/([a-z_]+)/(0x[0-9a-fA-F]{40})", arg)
@@ -1428,6 +1507,9 @@ class Bot:
             good.append(T(f"το αγοράζουν {buy} από τους traders σου", f"{buy} of my traders are buying") if buy > 1 else T("το αγοράζει ένας trader σου", "one of my traders is buying")); score += min(buy, 2)
         if sell:
             bad.append(T(f"πουλάνε {sell} από τους traders σου", f"{sell} of my traders are selling") if sell > 1 else T("ένας trader σου πουλάει", "one of my traders is selling")); score -= min(sell, 2)
+        contract = next((x.get("address") for x in c.get("contracts") or [] if x.get("chain") == chain), "")
+        who, facts, plus, minus, extra = self.dev(chain, contract, slug, c.get("owner"))
+        good, bad, score = good + plus, bad + minus, score + extra
         if not floor:
             head = T("❔ Δεν πουλιέται κανένα τώρα", "❔ None for sale right now")
         elif floor > self.budget:
@@ -1447,6 +1529,7 @@ class Bot:
             out += ["", T("<b>Καλά</b>", "<b>Good</b>")] + ["✅ " + x for x in good]
         if bad:
             out += ["", T("<b>Πρόσεξε</b>", "<b>Careful</b>")] + ["⚠️ " + x for x in bad]
+        out += ["", T("<b>👤 Ποιος το έφτιαξε</b>", "<b>👤 Who made it</b>")] + facts
         people = self.doers(chain, slug, "buy") + self.doers(chain, slug, "sell") + [f"🎒 {esc(k)} " + T(f"κρατάει {v}", f"holds {v}") for k, v in sorted(hold.items(), key=lambda x: -x[1])[:5]]
         if people:
             out += ["", T("<b>Οι traders σου</b>", "<b>My traders</b>")] + people
@@ -1456,6 +1539,8 @@ class Bot:
         x = c.get("twitter_username") or ""
         links = ([f'<a href="https://x.com/{x}">X</a>'] if re.fullmatch(r"\w{1,15}", x) else []) + ([f'<a href="{esc(c["project_url"])}">site</a>'] if (c.get("project_url") or "").startswith("https://") else [])
         out += ["", T("Κοίτα και μόνη σου: ", "Look for yourself: ") + " · ".join(links)] if links else []
+        ok = x if re.fullmatch(r"\w{1,15}", x) else ""
+        out += ["", f'🧠 <a href="{esc(self.ask_grok(slug, ok, who))}">' + T("Ρώτα το Grok για το X και τον dev", "Ask Grok about their X and the dev") + "</a>"]
         return "\n".join(out) + T("\n\nΒγαίνει από κανόνες, δεν ξέρω αν θα ανέβει. Εσύ αποφασίζεις.", "\n\nThis comes from fixed rules, I cannot know if it will go up. I decide.")
 
     # ---------- commands ----------
