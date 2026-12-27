@@ -13,6 +13,8 @@ A Telegram bot that watches NFT traders on OpenSea and tells you what they buy a
 - Tells you when several of them buy the same collection, with who, how many, at what price and when
 - Reads your own public NFTs and warns you when a trader sells something you hold
 - Saves each verdict with the price, then checks after 1, 3 and 7 days if it was right
+- Answers questions like "what did NAME do yesterday" with every buy, sale, price and profit
+- Counts two OpenSea profiles as one trader, if you tell it they are the same person
 - Buttons instead of commands, in English or Greek
 
 It only reads public data. It has no private keys and cannot buy, sell or move anything.
