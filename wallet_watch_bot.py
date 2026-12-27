@@ -1155,10 +1155,10 @@ class Bot:
                  "The 👍 comes from fixed rules: how many buy, how much it already moved, how easily it sells. Not a prediction. The bot never buys, I decide.")
 
     def c_about(self, _):
-        return T("🛠 <b>Πώς φτιάχτηκε</b>\nΤο έφτιαξε η Tzo (@tzogirl) μαζί με τον Claude. Τρέχει όλη μέρα σε ένα παλιό Raspberry Pi.\n\n"
+        return T("🛠 <b>Πώς φτιάχτηκε</b>\nΤο έφτιαξε η Tzo (@tzogirl) μαζί με τον Claude. Τρέχει όλη μέρα σε ένα παλιό Raspberry Pi 3. Το στήσιμο της πήρε 45 λεπτά, από την κάρτα SD μέχρι να τρέξει.\n\n"
                  "Διαβάζει δημόσια στοιχεία από το OpenSea, μου λέει τι αγοράζουν και τι πουλάνε οι traders που βλέπω, προσέχει τα δικά μου NFT και κρατάει σκορ αν είχε δίκιο.\n\n"
                  "Δεν έχει private keys και δεν μπορεί να αγοράσει ή να πουλήσει.",
-                 f"🛠 <b>How it was made</b>\nBuilt by Tzo (@tzogirl) with Claude. Made to run all day on an old Raspberry Pi.\n\n"
+                 f"🛠 <b>How it was made</b>\nBuilt by Tzo (@tzogirl) with Claude. Made to run all day on an old Raspberry Pi 3. Her setup took 45 minutes, from SD card to running bot.\n\n"
                  "It reads public OpenSea data, tells me what the traders I follow buy and sell, keeps an eye on my own NFTs and scores its own calls.\n\n"
                  "It holds no private keys and cannot buy or sell.")
 

@@ -50,6 +50,10 @@ Most things have a button in the bot. The rest are in `.env`:
 
 After a change, run `sudo systemctl restart wallet-watch`. For new keys, run `bash setup.sh reset`.
 
+## How I made it
+
+I had an old Raspberry Pi 3 B+ sitting unused, so I gave it a job. I built the bot with Claude. Setting up the Pi took 45 minutes, from the SD card to a running bot: write the system, connect from my browser, run the setup script. No monitor or keyboard on the Pi.
+
 ## Good to know
 
 The verdicts come from fixed rules, not predictions. Other people's trades are not financial advice, and you can lose money on NFTs.
