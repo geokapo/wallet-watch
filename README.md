@@ -6,7 +6,7 @@ A Telegram bot that watches NFT traders on OpenSea and tells you what they buy a
 
 ## What it does
 
-- **Worth it?** Send it an OpenSea link before you buy. It shows the price, the best offer, what you would lose if you changed your mind right away, warning signs, who made the contract, and what your traders are doing. It also gives you a ready question for Grok about the project's X account
+- **Worth it?** Send it an OpenSea link before you buy. It shows the price, the best offer, what you would lose if you changed your mind right away, warning signs, who made it and since when, and what your traders are doing. It also gives you a ready question for Grok about the project's X account
 - **Shows your own buys**, usually within a minute or two where you trade often, with the price where you break even. It pings you when you get there
 - **Watches your open offers** and tells you when one is accepted or outbid
 - Messages you when a trader you follow buys, sells, lists or mints

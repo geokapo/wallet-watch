@@ -74,10 +74,6 @@ DIGEST_HOUR = 19
 MY_CHAINS = CHAINS + [c for c in ("monad",) if c not in CHAINS]   # your own NFTs are also read here
 MOVE = .30              # how much the price of something you hold must move
 
-# Open explorers, no key needed: who made the contract.
-EXPLORERS = {"ethereum": "https://eth.blockscout.com", "base": "https://base.blockscout.com",
-             "ink": "https://explorer.inkonchain.com", "robinhood": "https://robinhoodchain.blockscout.com"}
-
 STABLE = {"USDC", "USDG", "USDT", "USDC.E", "USDT0", "DAI"}
 COINS = {"ETH": "ethereum", "WETH": "ethereum", "APE": "apecoin", "WAPE": "apecoin",
          "MON": "monad", "WMON": "monad", "HYPE": "hyperliquid", "WHYPE": "hyperliquid",
@@ -1349,66 +1345,50 @@ class Bot:
                                   f"\n\nIf all are accepted you pay <b>{total}</b>. Cancel on OpenSea, not here.")
 
     # ---------- worth it? ----------
-    def explore(self, chain, path, params=None):
-        try:
-            got = requests.get(EXPLORERS[chain] + path, params=params, timeout=20)
-            return got.json() if got.status_code == 200 else {}
-        except (requests.RequestException, ValueError, KeyError) as e:
-            log.warning("explorer %s: %s", chain, type(e).__name__)
-            return {}
-
-    def dev(self, chain, contract, slug, owner):
-        """Who made it: wallet age, other contracts, what they hold and sold. Only what is visible on chain."""
-        facts, good, bad, score = [], [], [], 0
-        page = self.explore(chain, f"/api/v2/addresses/{contract}") if chain in EXPLORERS and contract else {}
-        made = page.get("creation_transaction_hash")
-        # If a factory made it (e.g. OpenSea Studio), the dev is whoever signed the transaction.
-        who = ((self.explore(chain, f"/api/v2/transactions/{made}").get("from") or {}).get("hash") if made else None) or page.get("creator_address_hash") or owner or ""
-        who = who.lower()
-        if page.get("is_scam"):
-            bad.append(T("ο explorer το έχει σημειώσει ως scam", "the explorer flags it as a scam")); score -= 5
-        if page and page.get("is_verified"):
-            good.append(T("ο κώδικας του contract είναι ανοιχτός, μπορεί να τον διαβάσει όποιος θέλει", "the contract code is public, anyone can read it"))
-        elif page:
-            bad.append(T("ο κώδικας του contract είναι κρυφός", "the contract code is hidden")); score -= 1
+    def dev(self, slug, who):
+        """Who made it, from their OpenSea profile: how old it is, what else they made, what they hold and sold."""
+        who, facts, good, bad, score = (who or "").lower(), [], [], [], 0
         if not ADDR.match(who):
-            return None, [T("Δεν βρήκα ποιος το έφτιαξε.", "Could not find who made it.")], good, bad, score
-        name = ""
+            return "", [T("Δεν βρήκα ποιος το έφτιαξε.", "Could not find who made it.")], good, bad, score
         try:
             a = self.sea.get(f"/accounts/{who}")
-            name = a.get("username") or ""
-            handles = [x.get("username") for x in a.get("social_media_accounts") or [] if (x.get("platform") or "").lower() in ("twitter", "x") and x.get("username")]
-            if handles:
-                facts.append(T("Δηλώνει X: ", "Says X is: ") + f'<a href="https://x.com/{esc(handles[0].lstrip("@"))}">@{esc(handles[0].lstrip("@"))}</a>')
+        except ApiError:
+            a = {}
+        name, since = a.get("username") or "", str(a.get("joined_date") or "")[:10]
+        facts.append(f'<a href="https://opensea.io/{who}">{esc(name or who[:8] + "…")}</a>')
+        for x in a.get("social_media_accounts") or []:
+            h = (x.get("username") or "").lstrip("@")
+            if (x.get("platform") or "").lower() in ("twitter", "x") and re.fullmatch(r"\w{1,15}", h):
+                facts.append(T("Το δικό του X: ", "Their own X: ") + f'<a href="https://x.com/{h}">@{h}</a>')
+                break
+        else:
+            facts.append(T("Δεν δηλώνει προσωπικό X", "No personal X listed"))
+        try:
+            days = max(0, int((time.time() - time.mktime(time.strptime(since, "%Y-%m-%d"))) / 86400))
+            facts.append(T(f"Στο OpenSea από {since[8:]}/{since[5:7]}/{since[:4]}", f"On OpenSea since {since}"))
+            if days < 30:
+                bad.append(T(f"ο dev εμφανίστηκε πριν {days} μέρες, δεν φαίνεται τι έκανε πριν", f"the dev showed up {days} days ago, no visible past")); score -= 1
+            elif days > 365:
+                good.append(T("ο dev έχει προφίλ πάνω από χρόνο", "the dev's profile is over a year old")); score += 1
+        except ValueError:
+            pass
+        try:
+            made = [x["collection"] for x in self.sea.get("/collections", [("creator_username", name), ("limit", 50)]).get("collections") or [] if x.get("collection") and x["collection"] != slug] if name else []
+            facts.append(T("Άλλες συλλογές του: ", "Other collections: ") + ", ".join(coll_link(g) for g in made[:4]) + (f" +{len(made) - 4}" if len(made) > 4 else "") if made
+                         else T("Δεν βρήκα άλλη συλλογή του", "Found no other collection by them"))
         except ApiError:
             pass
-        facts.insert(0, f'Wallet: <a href="https://opensea.io/{who}">{esc(name or who[:8] + "…")}</a>')
-        q = {"module": "account", "action": "txlist", "address": who, "sort": "asc", "page": 1}
-        here = self.explore(chain, "/api", {**q, "offset": 50}).get("result") or [] if chain in EXPLORERS else []
-        first = [int(x["timeStamp"]) for net in EXPLORERS for x in ((here if net == chain else self.explore(net, "/api", {**q, "offset": 1}).get("result")) or [])[:1] if str(x.get("timeStamp") or "").isdigit()]
-        if first:
-            days = int((time.time() - min(first)) / 86400)
-            if days < 30:
-                bad.append(T(f"ο dev έχει ολοκαίνουργιο wallet ({days} ημερών), δεν φαίνεται τι έκανε πριν", f"the dev uses a brand new wallet ({days} days), no visible past")); score -= 1
-            else:
-                facts.append(T(f"Το wallet του υπάρχει {days} μέρες", f"Their wallet is {days} days old"))
-                if days > 365:
-                    good.append(T("ο dev έχει wallet με ιστορία πάνω από χρόνο", "the dev's wallet has over a year of history")); score += 1
-        others = {(x.get("contractAddress") or "").lower() for x in here} - {"", (contract or "").lower()}
-        if others:
-            facts.append(T(f"Έχει φτιάξει κι άλλα {len(others)} contracts στην ίδια αλυσίδα", f"Made {len(others)} more contracts on this chain"))
         try:
             own = self.sea.get(f"/collections/{slug}/holders", [("owned_by", who), ("limit", 1)]).get("holders") or []
             n = sum(int(h.get("quantity") or 0) for h in own if (h.get("address") or "").lower() == who)
-            facts.append(T(f"Κρατάει ο ίδιος {n}", f"Holds {n} themselves"))
+            facts.append(T(f"Κρατάει {n} από τη συλλογή του", f"Holds {n} of their own collection") if n else T("Δεν κρατάει κανένα σε αυτό το wallet", "Holds none in this wallet"))
         except ApiError:
             pass
         try:
-            sold = [e for e in self.sea.events(f"/events/accounts/{who}", [("chain", chain), ("collection", slug), ("event_type", "sale"), ("limit", 200)], pages=1)[0]
+            sold = [e for e in self.sea.events(f"/events/accounts/{who}", [("collection", slug), ("event_type", "sale"), ("limit", 200)], pages=1)[0]
                     if (e.get("seller") or "").lower() == who and (e.get("nft") or {}).get("collection") == slug]
             if sold:
-                usd = sum(self.prices.usd(*payment(e)) or 0 for e in sold)
-                facts.append(T(f"Έχει πουλήσει {len(sold)} για {money(usd)}", f"Has sold {len(sold)} for {money(usd)}"))
+                facts.append(T("Έχει πουλήσει ", "Has sold ") + f"{len(sold)}{'+' if len(sold) >= 200 else ''}, {money(sum(self.prices.usd(*payment(e)) or 0 for e in sold))}")
                 if len(sold) >= 5:
                     bad.append(T("ο dev πουλάει τα δικά του", "the dev is selling their own")); score -= 1
         except ApiError:
@@ -1471,7 +1451,10 @@ class Bot:
         for h in holders:
             if (h.get("address") or "").lower() in names:
                 hold[names[h["address"].lower()]] += int(h.get("quantity") or 0)
-        buy, sell = self.people(chain, slug, "buy"), self.people(chain, slug, "sell")
+        # Whoever sold as many as they bought is already out: not counted as a buyer.
+        net = self.db.q("SELECT COALESCE(w.grp, w.address), SUM(CASE e.kind WHEN 'buy' THEN e.qty ELSE -e.qty END), SUM(e.kind='sell') FROM events e JOIN wallets w "
+                        "ON w.address=e.address WHERE e.kind IN ('buy','sell') AND e.slug=? AND e.chain=? AND e.ts>=? GROUP BY 1", (slug, chain, int(now) - WINDOW))
+        buy, sell = sum(n > 0 for _, n, _ in net), sum(bool(k) for _, _, k in net)
         buyers = len({e.get("buyer") for e in recent})
         try:
             age = max(0, int((now - time.mktime(time.strptime((c.get("created_date") or "")[:10], "%Y-%m-%d"))) / 86400))
@@ -1487,6 +1470,10 @@ class Bot:
             bad.append(T(f"έχει ήδη ανέβει {move:.0%} σε μια μέρα, μπαίνεις μετά την άνοδο", f"already up {move:.0%} in a day, you would be late")); score -= 2
         elif move is not None and move < -.3:
             bad.append(T(f"πέφτει, {move:.0%} σε μια μέρα", f"falling, {move:.0%} in a day")); score -= 1
+        elif move is not None and move > .15:
+            bad.append(T(f"ανεβαίνει, {move:+.0%} σε μια μέρα", f"rising, {move:+.0%} in a day"))
+        elif move is not None and move < -.15:
+            bad.append(T(f"πέφτει λίγο, {move:+.0%} σε μια μέρα", f"slipping, {move:+.0%} in a day"))
         elif move is not None:
             good.append(T(f"η τιμή είναι ήρεμη, {move:+.0%} σε μια μέρα", f"calm price, {move:+.0%} in a day")); score += 1
         if age is not None and age <= 14:
@@ -1507,8 +1494,7 @@ class Bot:
             good.append(T(f"το αγοράζουν {buy} από τους traders σου", f"{buy} of my traders are buying") if buy > 1 else T("το αγοράζει ένας trader σου", "one of my traders is buying")); score += min(buy, 2)
         if sell:
             bad.append(T(f"πουλάνε {sell} από τους traders σου", f"{sell} of my traders are selling") if sell > 1 else T("ένας trader σου πουλάει", "one of my traders is selling")); score -= min(sell, 2)
-        contract = next((x.get("address") for x in c.get("contracts") or [] if x.get("chain") == chain), "")
-        who, facts, plus, minus, extra = self.dev(chain, contract, slug, c.get("owner"))
+        who, facts, plus, minus, extra = self.dev(slug, c.get("owner"))
         good, bad, score = good + plus, bad + minus, score + extra
         if not floor:
             head = T("❔ Δεν πουλιέται κανένα τώρα", "❔ None for sale right now")
