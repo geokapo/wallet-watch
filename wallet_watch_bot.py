@@ -441,9 +441,9 @@ def period(q):
         n, unit = max(1, int(m[1])), m[2]
         if unit[0] in "ωh":
             n = min(n, 720)
-            return now - n * 3600, now, T(f"τις τελευταίες {n} ώρες", f"last {n} hours")
+            return now - n * 3600, now, T("την τελευταία ώρα" if n == 1 else f"τις τελευταίες {n} ώρες", "last hour" if n == 1 else f"last {n} hours")
         n = min(30, n * 7 if unit in ("εβδομ", "week") else n)
-        return now - n * 86400, now, T(f"τις τελευταίες {n} μέρες", f"last {n} days")
+        return now - n * 86400, now, T("το τελευταίο 24ωρο" if n == 1 else f"τις τελευταίες {n} μέρες", "last 24 hours" if n == 1 else f"last {n} days")
     if re.search(r"εβδομαδα|\bweek", q):
         return now - 7 * 86400, now, T("τις τελευταίες 7 μέρες", "last 7 days")
     if re.search(r"\bμηνα|\bmonth", q):
@@ -458,6 +458,11 @@ def ago(ts):
     if m >= 2880:
         return T(f"πριν {m // 1440} μέρες", f"{m // 1440} days ago")
     return T("πριν 1 λεπτό" if m == 1 else f"πριν {m} λεπτά", f"{m} min ago") if m < 90 else T(f"πριν {m / 60:.0f} ώρες", f"{m / 60:.0f} hours ago")
+
+
+def many(n, one, more):
+    """1 buy, 2 buys"""
+    return f"{n:,.0f} {one if round(n) == 1 else more}"
 
 
 def amount(x):
@@ -704,7 +709,7 @@ class Bot:
             bits.append(f'<a href="{esc(site)}">site</a>')
         try:
             info["days"] = days = int((time.time() - time.mktime(time.strptime((c.get("created_date") or "")[:10], "%Y-%m-%d"))) / 86400)
-            bits.append(("🆕 " if days <= 14 else "") + T(f"{max(days, 0)} ημερών", f"{max(days, 0)} days old"))
+            bits.append(("🆕 " if days <= 14 else "") + T(many(max(days, 0), "ημέρας", "ημερών"), many(max(days, 0), "day old", "days old")))
         except ValueError:
             pass
         return ([" · ".join(bits)] if bits else []), info
@@ -755,9 +760,9 @@ class Bot:
                 good.append(T("το βρίσκεις στην τιμή που το πήρε ή φθηνότερα", "you can get it at their price or lower")); score += 1
         if sales is not None:
             if sales >= 20:
-                good.append(T(f"πουλιέται εύκολα ({sales:.0f} πωλήσεις το 24ωρο)", f"easy to sell ({sales:.0f} sales in 24h)")); score += 1
+                good.append(T(f"πουλιέται εύκολα ({many(sales, 'πώληση', 'πωλήσεις')} το 24ωρο)", f"easy to sell ({many(sales, 'sale', 'sales')} in 24h)")); score += 1
             elif sales < 5:
-                bad.append(T(f"δύσκολα θα το πουλήσεις ({sales:.0f} πωλήσεις το 24ωρο)", f"hard to sell ({sales:.0f} sales in 24h)")); score -= 2
+                bad.append(T(f"δύσκολα θα το πουλήσεις ({many(sales, 'πώληση', 'πωλήσεις')} το 24ωρο)", f"hard to sell ({many(sales, 'sale', 'sales')} in 24h)")); score -= 2
         out = self.people(chain, slug, "sell")
         if out:
             bad.append(T(f"{out} traders ήδη πουλάνε", f"{out} traders already selling") if out > 1 else T("ένας trader ήδη πουλάει", "one trader is already selling")); score -= 1 + (out > 1)
@@ -813,7 +818,7 @@ class Bot:
             else:
                 verdict = T("👀 Μόνο ένας το αγοράζει. Δες το πριν βιαστείς.", "👀 Only one is buying. Look before you jump.")
             who = T(f"{buy} από τους traders σου έκαναν" if buy > 1 else "Ένας trader σου έκανε", f"{buy} of my traders made" if buy > 1 else "One trader made")
-            out.append(f"<b>{len(out) + 1}. {coll_link(slug)}</b> ({esc(chain)})\n{who} " + T(f"{n} αγορές σε 3 μέρες.", f"{n} buys in 3 days.")
+            out.append(f"<b>{len(out) + 1}. {coll_link(slug)}</b> ({esc(chain)})\n{who} " + T(many(n, "αγορά", "αγορές") + " σε 3 μέρες.", many(n, "buy", "buys") + " in 3 days.")
                        + "\n" + T(f"Το φθηνότερο κάνει {money(fl)}.", f"Cheapest one is {money(fl)}.")
                        + (T(f" Πουλήθηκαν {sales:,.0f} το τελευταίο 24ωρο.", f" {sales:,.0f} sold in the last 24h.") if sales is not None else "")
                        + "".join("\n   " + x for x in self.doers(chain, slug, "buy") + self.doers(chain, slug, "sell"))
@@ -963,7 +968,7 @@ class Bot:
                     gain, done, wins = gain + usd - paid, done + 1, wins + (usd > paid)
         if not buys:
             return [T("Καμία αγορά σου από τότε που ξεκίνησα. Θα τις βλέπω μόνος μου.", "No buys since I started. I will spot them on my own.")]
-        out = [T(f"{buys} αγορές, οι {noted} αφού σου είχα γράψει για τη συλλογή", f"{buys} buys, {noted} after a call from me")]
+        out = [T(many(buys, "αγορά", "αγορές") + f", {'η' if noted == 1 else 'οι'} {noted} αφού σου είχα γράψει για τη συλλογή", many(buys, "buy", "buys") + f", {noted} after a call from me")]
         if done:
             out.append(T(f"Πούλησες {done}, τα {wins} με κέρδος. Σύνολο", f"Sold {done}, {wins} in profit. Total") + f" {'+' if gain >= 0 else '-'}{money(abs(gain))}" + T(" πριν τα fees", " before fees"))
         return out
@@ -1393,7 +1398,7 @@ class Bot:
             bid, left = bids.get(slug), (ends - time.time()) / 3600
             place = "" if not (whole and bid and usd) else T(f"\n   ⬆️ άλλος δίνει {money(bid)}", f"\n   ⬆️ someone offers {money(bid)}") if bid > usd * 1.005 else T("\n   🥇 είσαι η καλύτερη", "\n   🥇 you are the best offer")
             out.append(f"• {coll_link(slug)}" + (f" #{esc(item)}" if item else "") + f" ({esc(chain)}): {money(usd)}" + (f" ×{n}" if n > 1 else "")
-                       + (T(f", λήγει σε {left:.0f} ώρες" if left < 48 else f", λήγει σε {left / 24:.0f} μέρες", f", ends in {left:.0f} hours" if left < 48 else f", ends in {left / 24:.0f} days") if 0 < left < 9000 else "") + place)
+                       + (T(", λήγει σε " + many(left, "ώρα", "ώρες") if left < 48 else f", λήγει σε {left / 24:.0f} μέρες", ", ends in " + many(left, "hour", "hours") if left < 48 else f", ends in {left / 24:.0f} days") if 0 < left < 9000 else "") + place)
         total = money(sum((usd or 0) * n for _, _, _, usd, n, _, _ in rows))
         return "\n".join(out) + T(f"\n\nΑν τα δεχτούν όλα, πληρώνεις <b>{total}</b>. Ακυρώνεις από το OpenSea, όχι από εδώ.",
                                   f"\n\nIf all are accepted you pay <b>{total}</b>. Cancel on OpenSea, not here.")
@@ -1421,7 +1426,7 @@ class Bot:
             days = max(0, int((time.time() - time.mktime(time.strptime(since, "%Y-%m-%d"))) / 86400))
             facts.append(T(f"Στο OpenSea από {since[8:]}/{since[5:7]}/{since[:4]}", f"On OpenSea since {since}"))
             if days < 30:
-                bad.append(T(f"ο dev εμφανίστηκε πριν {days} μέρες, δεν φαίνεται τι έκανε πριν", f"the dev showed up {days} days ago, no visible past")); score -= 1
+                bad.append(T(f"ο dev εμφανίστηκε πριν {many(days, 'μέρα', 'μέρες')}, δεν φαίνεται τι έκανε πριν", f"the dev showed up {many(days, 'day', 'days')} ago, no visible past")); score -= 1
             elif days > 365:
                 good.append(T("ο dev έχει προφίλ πάνω από χρόνο", "the dev's profile is over a year old")); score += 1
         except ValueError:
@@ -1519,7 +1524,7 @@ class Bot:
         if sales is not None and sales >= 20:
             good.append(T(f"πουλιέται εύκολα, {sales:,.0f} πωλήσεις το 24ωρο", f"easy to sell, {sales:,.0f} sales in 24h")); score += 1
         elif sales is not None and sales < 5:
-            bad.append(T(f"δύσκολα θα το πουλήσεις, {sales:.0f} πωλήσεις το 24ωρο", f"hard to sell, {sales:.0f} sales in 24h")); score -= 2
+            bad.append(T(f"δύσκολα θα το πουλήσεις, {many(sales, 'πώληση', 'πωλήσεις')} το 24ωρο", f"hard to sell, {many(sales, 'sale', 'sales')} in 24h")); score -= 2
         if move is not None and move > .4:
             bad.append(T(f"έχει ήδη ανέβει {move:.0%} σε μια μέρα, μπαίνεις μετά την άνοδο", f"already up {move:.0%} in a day, you would be late")); score -= 2
         elif move is not None and move < -.3:
@@ -1531,7 +1536,7 @@ class Bot:
         elif move is not None:
             good.append(T(f"η τιμή είναι ήρεμη, {move:+.0%} σε μια μέρα", f"calm price, {move:+.0%} in a day")); score += 1
         if age is not None and age <= 14:
-            bad.append(T(f"πολύ νέα συλλογή, {age} ημερών", f"very new, {age} days old")); score -= 1
+            bad.append(T(f"πολύ νέα συλλογή, {many(age, 'ημέρας', 'ημερών')}", f"very new, {many(age, 'day', 'days')} old")); score -= 1
         if supply and owners and owners / supply >= .4:
             good.append(T(f"μοιρασμένη σε πολλούς, {owners:,} κάτοχοι", f"well spread, {owners:,} holders")); score += 1
         elif supply and owners and owners / supply < .2:
@@ -1539,7 +1544,7 @@ class Bot:
         if top and top > .3:
             bad.append(T(f"οι 10 μεγαλύτεροι έχουν το {top:.0%}, μπορούν να ρίξουν την τιμή", f"the top 10 hold {top:.0%}, they can sink the price")); score -= 1
         if len(recent) >= 50 and buyers / len(recent) < .25:
-            bad.append(T(f"ύποπτη κίνηση, μόνο {buyers} αγοραστές στις {len(recent)} τελευταίες πωλήσεις", f"odd activity, only {buyers} buyers in the last {len(recent)} sales")); score -= 2
+            bad.append(T(f"ύποπτη κίνηση, μόνο {many(buyers, 'αγοραστής', 'αγοραστές')} στις {len(recent)} τελευταίες πωλήσεις", f"odd activity, only {many(buyers, 'buyer', 'buyers')} in the last {len(recent)} sales")); score -= 2
         if not c.get("twitter_username"):
             bad.append(T("δεν δηλώνει X", "no X account listed")); score -= 1
         if fee >= .08:
@@ -1686,7 +1691,7 @@ class Bot:
         for a, l in self.db.q("SELECT address, label FROM wallets WHERE main IS NULL ORDER BY label"):
             n = self.db.q("SELECT COUNT(*) FROM wallets WHERE main=?", (a,))[0][0]
             twins = [x for (x,) in self.db.q("SELECT label FROM wallets WHERE main IS NULL AND address<>? AND COALESCE(grp, address)=? ORDER BY label", (a, self.group(a)))]
-            out.append(f'• {self.who(a, l)}' + (f" +{n} wallets" if n else "") + (T(" 🔗 ίδιος με ", " 🔗 same as ") + ", ".join(esc(x) for x in twins) if twins else "") + f"\n<code>{a}</code>")
+            out.append(f'• {self.who(a, l)}' + (" +" + many(n, "wallet", "wallets") if n else "") + (T(" 🔗 ίδιος με ", " 🔗 same as ") + ", ".join(esc(x) for x in twins) if twins else "") + f"\n<code>{a}</code>")
         return (T("👥 <b>Αυτούς βλέπω</b>\nΓράψε /last και το όνομα για τις κινήσεις του.\n\n", "👥 <b>Who I follow</b>\n\n") if out else "") + "\n".join(out) or T("Κανέναν ακόμη.", "Nobody yet.")
 
     def pick(self, arg):
@@ -1712,7 +1717,7 @@ class Bot:
         label = user or addr[:6] + "…" + addr[-4:]
         x = self.track(addr, label)
         extra = self.db.q("SELECT COUNT(*) FROM wallets WHERE main=?", (addr,))[0][0]
-        note = T(f"\nΜαζί με άλλα {extra} δικά του wallets.", f"\nPlus {extra} more of their wallets.") if extra else ""
+        note = T(f"\nΜαζί με {'άλλο 1 δικό του wallet' if extra == 1 else f'άλλα {extra} δικά του wallets'}.", f"\nPlus {many(extra, 'more wallet', 'more wallets')} of theirs.") if extra else ""
         note += T("\n⚠️ Πολλά wallets για το όριο του key, τα ήσυχα θα τα βλέπω αραιά.", "\n⚠️ Many wallets for one key, quiet ones are checked less often.") if self.quiet() > 3600 else ""
         found = f"X: https://x.com/{x}" if x else T("Δεν δηλώνει X στο OpenSea.", "No X on their OpenSea profile.")
         return T("✅ Βλέπω πλέον τον ", "✅ Now watching ") + f"{esc(label)}\n<code>{addr}</code>\n{found}{note}"
@@ -1875,7 +1880,7 @@ class Bot:
             if len(pack) > 6:
                 out.append(T(f"…και άλλα {len(pack) - 6}", f"…and {len(pack) - 6} more"))
         if len(order) > 15:
-            out += ["", T(f"…και κινήσεις σε άλλες {len(order) - 15} συλλογές. Ρώτα με για μία μέρα ή μία συλλογή.", f"…and moves in {len(order) - 15} more collections. Ask me for one day or one collection.")]
+            out += ["", T(f"…και κινήσεις σε {'άλλη 1 συλλογή' if len(order) == 16 else f'άλλες {len(order) - 15} συλλογές'}. Ρώτα με για μία μέρα ή μία συλλογή.", f"…and moves in {many(len(order) - 15, 'more collection', 'more collections')}. Ask me for one day or one collection.")]
         coins = []
         if not only and not slugs:
             for w in group:
@@ -1970,7 +1975,7 @@ class Bot:
             link = f'<a href="https://opensea.io/{addr}">{esc(user or name)}</a>' + (
                 f' (<a href="https://x.com/{x}">X</a>)' if x else "")
             if len(flips) < 5:
-                out.append((-1e8, T(f"➖ {link}: μόνο {len(flips)} αγοραπωλησίες, λίγες για συμπέρασμα", f"➖ {link}: only {len(flips)} trades, too few to judge")))
+                out.append((-1e8, T(f"➖ {link}: μόνο {many(len(flips), 'αγοραπωλησία', 'αγοραπωλησίες')}, λίγες για συμπέρασμα", f"➖ {link}: only {many(len(flips), 'trade', 'trades')}, too few to judge")))
                 continue
             wins, profit = sum(b < s for b, s in flips), sum(s - b for b, s in flips)
             med = statistics.median(b for b, _ in flips)
