@@ -60,7 +60,7 @@ def load_env(path=os.path.join(HERE, ".env")):
 load_env()
 CHAINS = os.getenv("CHAINS", "ethereum,robinhood,ink,base,ape_chain,megaeth").replace(" ", "").split(",")
 POLL = max(60, int(os.getenv("POLL_SECONDS", "300")))
-MAX_PER_HOUR = int(os.getenv("MAX_REQUESTS_PER_HOUR", "550"))
+MAX_PER_HOUR = int(os.getenv("MAX_REQUESTS_PER_HOUR", "1200"))
 GAP = float(os.getenv("SECONDS_BETWEEN_CALLS", "5"))
 SHARED = os.getenv("SHARED_KEY", "0") == "1"    # 1 if another bot uses the same key: backs off earlier
 WINDOW = 72 * 3600      # window for the "loading up" signal
@@ -96,6 +96,7 @@ class OpenSea:
         self.s.headers.update({"x-api-key": key, "accept": "application/json"})
         self.lock = threading.Lock()
         self.calls = deque()
+        self.last = 0                       # last polling call: other calls must not push the traders back
         self.calm, self.hold = False, 0     # calm: polling in progress, hold: back off until
 
     def background(self):
@@ -123,14 +124,17 @@ class OpenSea:
                     self.calls.popleft()
                 # Polling leaves 50 calls free, so your commands answer right away.
                 room = MAX_PER_HOUR - (50 if threading.current_thread() is threading.main_thread() and MAX_PER_HOUR > 100 else 0)
-                gap = GAP if self.background() else 0.5
                 if self.background() and now < self.hold:
                     wait = self.hold - now
                 elif len(self.calls) >= room:
                     wait = self.calls[len(self.calls) - room] + 3600 - now
-                elif self.calls and now - self.calls[-1] < gap:
-                    wait = self.calls[-1] + gap - now
+                elif self.calls and now - self.calls[-1] < .5:
+                    wait = self.calls[-1] + .5 - now
+                elif self.background() and now - self.last < GAP:
+                    wait = self.last + GAP - now
                 else:
+                    if self.background():
+                        self.last = now
                     self.calls.append(now)
                     return
             time.sleep(max(0.05, min(wait, 30)))
@@ -631,16 +635,21 @@ class Bot:
 
     # ---------- polling ----------
     def poll_one(self, wallet, label, chain):
-        now = int(time.time())
+        """The new moves of a wallet on one chain, or on all of them with one call when chain is '*'."""
+        now, every = int(time.time()), chain == "*"
         row = self.db.q("SELECT ts FROM cursors WHERE address=? AND chain=?", (wallet, chain))
+        if not row and every:       # known wallet, first time with one call: go on from where each chain was
+            row = [r for r in self.db.q("SELECT MIN(ts) FROM cursors WHERE address=? AND chain<>'swaps'", (wallet,)) if r[0]]
         first = not row
         after = now - WINDOW if first else row[0][0] - OVERLAP
-        raw, cut = self.sea.events(f"/events/accounts/{wallet}", [
-            ("chain", chain), ("event_type", "sale"), ("event_type", "mint"),
+        raw, cut = self.sea.events(f"/events/accounts/{wallet}", ([] if every else [("chain", chain)]) + [
+            ("event_type", "sale"), ("event_type", "mint"),
             ("event_type", "transfer"), ("event_type", "listing"),
             ("after", after), ("limit", 200)], pages=5)
         if cut:
             log.warning("%s/%s: too many events, some were not read", label, chain)
+        if every:
+            raw = [ev for ev in raw if ev.get("chain") in CHAINS]
         fresh = {}
         def tx_token(e):
             return e["tx"], e["token"]
@@ -654,8 +663,8 @@ class Bot:
                     and ev.get("transaction") not in known_tx):
                 if self.db.q("SELECT 1 FROM events WHERE address=? AND kind='sell' AND tx=? LIMIT 1", (wallet, ev.get("transaction"))):
                     continue
-                ev = self.sale_behind(ev, wallet, chain, people) or ev
-            e = parse(ev, wallet, chain, self.prices)
+                ev = self.sale_behind(ev, wallet, ev["chain"] if every else chain, people) or ev
+            e = parse(ev, wallet, ev.get("chain") or chain if every else chain, self.prices)
             if e and not self.db.q("SELECT 1 FROM events WHERE id=?", (e["id"],)):
                 fresh[e["id"]] = e
             if e and e["kind"] == "sell":
@@ -672,17 +681,18 @@ class Bot:
             for e in sorted(fresh.values(), key=lambda e: e["ts"]):
                 again = e["kind"] == "list" and (e["token"] in listed or self.db.q(
                     "SELECT 1 FROM events WHERE address=? AND chain=? AND token=? AND kind='list' AND ts>?",
-                    (wallet, chain, e["token"], now - WINDOW)))
+                    (wallet, e["chain"], e["token"], now - WINDOW))) or e["kind"] == "mint" and self.db.q(     # a long mint: told once
+                    "SELECT 1 FROM events WHERE address=? AND chain=? AND slug=? AND kind='mint' AND ts>?", (wallet, e["chain"], e["slug"], now - 1800))
                 if e["kind"] == "list":
                     listed.add(e["token"])
                 # No alert: old, second listing of the same NFT, transfer to their own other wallet.
                 if e["ts"] < now - STALE or again or (e["kind"] == "send" and e["to"] in family):
                     hush.append(e)
                 else:
-                    groups[(e["kind"], e["slug"])].append(e)
+                    groups[(e["chain"], e["kind"], e["slug"])].append(e)
             self.db.save(hush)
-            for (kind, slug), evs in groups.items():
-                if not self.alert(label, chain, kind, slug, evs):
+            for (where, kind, slug), evs in groups.items():
+                if not self.alert(label, where, kind, slug, evs):
                     raise ApiError(-1, "Telegram: message not sent")
                 self.db.save(evs)
         if self.db.q("SELECT 1 FROM wallets WHERE address=?", (wallet,)):
@@ -919,6 +929,33 @@ class Bot:
         return (T(f"🔥 <b>Τι αγοράζουν τώρα οι traders σου</b>\nΜόνο όσα κάνουν έως {money(self.budget)}", f"🔥 <b>What the traders I follow are buying</b>\nOnly things up to {money(self.budget)}")
                 + "\n\n" + "\n\n".join(out) + "\n\n" + T("Σου δείχνω τι κάνουν άλλοι. Δεν σημαίνει ότι θα βγάλεις κέρδος.", "This is what others do, not a promise of profit."))
 
+    def tell_move(self, slug, n, old, usd, secs):
+        up, hours = usd > old, round(secs / 3600)
+        time_ = T("την τελευταία ώρα" if hours < 2 else f"σε {hours} ώρες", "in the last hour" if hours < 2 else f"in {hours}h")
+        return self.tg.send(("📈 " if up else "📉 ") + T(f"<b>{OWNER}, κουνήθηκε κάτι δικό σου</b>", f"<b>{OWNER}, something you hold moved</b>") + f"\n{coll_link(slug)}: "
+                            + f"{money(old)} → {money(usd)} ({usd / old - 1:+.0%} {time_})\n" + T(f"Έχεις {n}.", f"You hold {n}.") + " "
+                            + (T("Δες αν θέλεις να πουλήσεις.", "Check if you want to sell.") if up else T("Δες τι έγινε πριν αποφασίσεις.", "See what happened before deciding.")))
+
+    def watch_best(self):
+        """The things you hold that are worth something: price every 10 minutes, and a second look before it pings."""
+        now = int(time.time())
+        rows = self.db.q("SELECT m.slug, m.n, f.usd, f.ts FROM mine m JOIN floors f ON f.slug=m.slug WHERE f.usd*m.n>=5 ORDER BY f.usd*m.n DESC LIMIT 40")
+        for slug, n, old, ts in [r for r in rows if now >= int(self.db.setting(f"look|{r[0]}", 0))][:1]:
+            self.db.set(f"look|{slug}", now + 600)
+            floor, sym, _ = self.sea.stats(slug)
+            usd, seen = self.prices.usd(floor, sym) if floor else None, self.db.setting(f"moved?|{slug}") == "1"
+            if not usd:
+                continue
+            if abs(usd / old - 1) < MOVE:
+                if seen:
+                    self.db.set(f"moved?|{slug}", 0)
+            elif not seen:
+                self.db.set(f"moved?|{slug}", 1)
+                self.db.set(f"look|{slug}", now + 60)
+            elif self.tell_move(slug, n, old, usd, now - ts):
+                self.db.set(f"moved?|{slug}", 0)
+                self.db.q("INSERT OR REPLACE INTO floors VALUES(?,?,?)", (slug, usd, now))
+
     def watch_floors(self):
         """Checks the price of everything you hold once a day, a few at a time."""
         now = int(time.time())
@@ -937,11 +974,7 @@ class Bot:
             usd = usd or 0
             # Only when comparing yesterday with today, and only for real money.
             if old and usd and now - ts < 3 * 86400 and max(old, usd) * n >= 5 and abs(usd / old - 1) >= MOVE:
-                up = usd > old
-                text = (("📈 " if up else "📉 ") + T(f"<b>{OWNER}, κουνήθηκε κάτι δικό σου</b>", f"<b>{OWNER}, something you hold moved</b>") + f"\n{coll_link(slug)}: "
-                        + f"{money(old)} → {money(usd)} ({usd / old - 1:+.0%})\n" + T(f"Έχεις {n}.", f"You hold {n}.") + " "
-                        + (T("Δες αν θέλεις να πουλήσεις.", "Check if you want to sell.") if up else T("Δες τι έγινε πριν αποφασίσεις.", "See what happened before deciding.")))
-                if not self.tg.send(text):
+                if not self.tell_move(slug, n, old, usd, now - ts):
                     return
             self.db.q("INSERT OR REPLACE INTO floors VALUES(?,?,?)", (slug, usd, now))
 
@@ -1166,10 +1199,18 @@ class Bot:
         if chain == "swaps":
             live = self.db.q("SELECT 1 FROM events WHERE address=? AND ts>? LIMIT 1", (wallet, recent))
             wait = 2 * POLL
+        elif chain == "*":
+            return age >= self.fast() - 10
+        elif self.off.get((wallet, "*"), 0) < time.time():
+            return age >= 7200      # one call covers every chain, this only double checks
         else:
             live = self.db.q("SELECT 1 FROM events WHERE address=? AND chain=? AND ts>? LIMIT 1", (wallet, chain, recent))
             wait = POLL
         return age >= (wait if live else self.quiet()) - 30
+
+    def fast(self):
+        """Seconds between two looks at the same wallet: a minute, more when you follow many."""
+        return max(60, len(self.wallets()) * 3600 / (MAX_PER_HOUR * .6))
 
     def quiet(self):
         return max(900, len(self.wallets()) * (len(CHAINS) + 1) * 3600 / (MAX_PER_HOUR * .45))
@@ -1220,13 +1261,18 @@ class Bot:
             self.seed()
         except ApiError as e:
             errors.append(str(e))
-        for wallet, label in self.wallets():
-            for chain in ["swaps"] + CHAINS:
+        extra = 0
+        for look in (["*"], ["swaps"] + CHAINS):        # everybody's moves first, the slow checks a few at a time
+            for wallet, label, chain in [(w, l, c) for w, l in self.wallets() for c in look]:
                 if self.paused():
                     return
                 try:
                     if self.off.get((wallet, chain), 0) > time.time() or not self.due(wallet, chain):
                         continue
+                    if chain != "*" and self.off.get((wallet, "*"), 0) < time.time():
+                        extra += 1
+                        if extra > 4:
+                            break
                     if chain == "swaps":
                         self.poll_swaps(wallet, label)
                     else:
@@ -1234,7 +1280,9 @@ class Bot:
                 except ApiError as e:
                     log.warning("%s/%s: %s", label, chain, e)
                     if e.status in (400, 404):      # not accepted: again tomorrow, without affecting the rest
-                        self.off[(wallet, chain)] = time.time() + 86400
+                        self.off[(wallet, chain)] = time.time() + (3600 if chain == "*" else 86400)
+                        if chain == "*":
+                            continue
                         if chain not in self.told and self.tg.send(
                                 T(f"ℹ️ Το OpenSea δεν μου δίνει κινήσεις του {esc(label)} στο {esc(chain)} ({e.status}). Ξαναδοκιμάζω αύριο.", f"ℹ️ OpenSea has no {esc(chain)} activity for {esc(label)} ({e.status}). Trying again tomorrow."), silent=True):
                             self.told.add(chain)
@@ -1273,7 +1321,7 @@ class Bot:
                 self.cycle()
             except Exception:
                 log.exception("cycle")
-            time.sleep(max(5, POLL - (time.time() - start)))
+            time.sleep(max(5, self.fast() - (time.time() - start)))
 
     # ---------- your own moves, right away ----------
     def mine_loop(self):
@@ -1285,6 +1333,7 @@ class Bot:
                     self.scan_mine()
                     self.scan_offers()
                     self.watch_buys()
+                    self.watch_best()
             except ApiError as e:
                 log.warning("mine: %s", e)
                 time.sleep(45)
@@ -1619,6 +1668,122 @@ class Bot:
             out += T(f", έκανε mint {n}{each}", f", minted {n}{each}")
         return out
 
+    def past(self, who, slug):
+        """How the dev's latest collections sell today: [(slug, floor in $, sales in 30 days)]"""
+        out = []
+        try:
+            name = self.sea.get(f"/accounts/{who}").get("username") if ADDR.match(who) else ""
+            made = self.sea.get("/collections", [("creator_username", name), ("limit", 20)]).get("collections") or [] if name else []
+            for g in [x["collection"] for x in made if x.get("collection") and x["collection"] != slug][:5]:
+                d = self.sea.get(f"/collections/{g}/stats")
+                t = d.get("total") or {}
+                month = next((i.get("sales") for i in d.get("intervals") or [] if i.get("interval") == "thirty_day"), 0)
+                out.append((g, self.prices.usd(float(t.get("floor_price") or 0), t.get("floor_price_symbol")), int(month or 0)))
+        except ApiError:
+            pass
+        return out
+
+    def drop_of(self, slug):
+        """The mint on OpenSea if it is open or still to come, else None."""
+        try:
+            d = self.sea.get(f"/drops/{slug}")
+        except ApiError:
+            return None
+        left = int(d.get("max_supply") or 0) - int(d.get("total_supply") or 0)
+        return d if (d.get("active_stage") or d.get("next_stage")) and (left > 0 or not d.get("max_supply")) else None
+
+    def c_mint(self, slug, d, c, floor):
+        """A mint that is open or coming, free or paid. Measured facts and fixed rules, not a prediction."""
+        chain, now, coin = d.get("chain") or "", time.time(), self.chain.COIN.get(d.get("chain"), "ETH")
+        supply, done = int(d.get("max_supply") or 0), int(d.get("total_supply") or 0)
+        stages = []
+        for g in d.get("stages") or []:
+            try:
+                start, end = (datetime.fromisoformat(g[k].replace("Z", "+00:00")).timestamp() for k in ("start_time", "end_time"))
+            except (KeyError, AttributeError, ValueError):
+                continue
+            if end > now:
+                native = int(g.get("price_currency_address") or "0x0", 16) == 0
+                price = 0 if int(g.get("price") or 0) == 0 else self.prices.usd(int(g["price"]) / 1e18, coin) if native else None
+                stages.append((start, g.get("stage_type") == "public_sale", str(g.get("label") or "?")[:50], price, int(g.get("max_per_wallet") or 0), int(g.get("allowlist_wallet_count") or 0)))
+        stages.sort()
+        def when(ts):
+            t = datetime.fromtimestamp(ts)
+            day = (t.date() - datetime.now().date()).days
+            return T("τώρα", "now") if ts <= now else (T("σήμερα", "today") if day == 0 else T("αύριο", "tomorrow") if day == 1 else t.strftime("%d/%m")) + t.strftime(" %H:%M")
+        def cost(price):
+            return T("σε άλλο token", "in another token") if price is None else money(price) if price else T("δωρεάν", "free")
+        free, paid = any(g[3] == 0 for g in stages), [g[3] for g in stages if g[3] != 0]
+        ask = max((x for x in paid if x), default=None)
+        good, bad, score = [], [], 0
+
+        lists, public = sum(g[5] for g in stages if not g[1]), next((g for g in stages if g[1]), None)
+        if supply and lists > supply - done:
+            bad.append(T(f"{lists:,} wallets είναι στις λίστες για {supply - done:,} NFT" + (", μπορεί να τελειώσει πριν το public" if public else ", δεν φτάνουν για όλους"),
+                         f"{lists:,} wallets are on the lists for {supply - done:,} NFTs" + (", it may sell out before the public" if public else ", not enough for everyone")))
+        if not public:
+            bad.append(T("μόνο για όσους είναι σε λίστα", "only for wallets on a list"))
+        elif public[4] >= 10:
+            bad.append(T(f"στο public παίρνει ο καθένας έως {public[4]}, λίγοι μπορεί να μαζέψουν πολλά", f"up to {public[4]} each in the public, a few can take many")); score -= 1
+        if supply >= 5000:
+            bad.append(T(f"πολλά κομμάτια ({supply:,}), θέλει πολλούς αγοραστές για να κρατηθεί η τιμή", f"large supply ({supply:,}), it needs many buyers to hold a price")); score -= 1
+        if ask and supply and not free:
+            bad.append(T(f"αν πουληθούν όλα, μαζεύει έως {money(ask * supply)}", f"if it sells out it takes in up to {money(ask * supply)}"))
+        if floor:
+            top = ask or 0
+            if floor > top * 1.2:
+                good.append(T(f"πουλιέται ήδη στα {money(floor)}, πάνω από το mint", f"it already sells at {money(floor)}, above the mint price")); score += 2
+            else:
+                bad.append(T(f"πουλιέται ήδη στα {money(floor)}, δεν συμφέρει το mint", f"it already sells at {money(floor)}, minting makes no sense")); score -= 3
+        who = (c.get("owner") or "").lower()
+        old = self.past(who, slug)
+        alive = [x for x in old if x[2] >= 10]
+        if old and not alive:
+            bad.append(T(f"οι προηγούμενες συλλογές του δεν πουλάνε, {many(sum(x[2] for x in old), 'πώληση', 'πωλήσεις')} σε 30 μέρες στις {len(old)} τελευταίες", f"their earlier collections do not sell, {many(sum(x[2] for x in old), 'sale', 'sales')} in 30 days over the last {len(old)}")); score -= 2
+        elif old:
+            good.append(T(f"{len(alive)} από τις {len(old)} τελευταίες συλλογές του πουλάνε ακόμη", f"{len(alive)} of their last {len(old)} collections still sell")); score += 2 if len(alive) * 2 >= len(old) else 1
+        fee = sum(float(f.get("fee") or 0) for f in c.get("fees") or []) / 100
+        if fee >= .08:
+            bad.append(T(f"υψηλά fees όταν πουλήσεις, {fee:.1%}", f"high fees when you sell, {fee:.1%}")); score -= 1
+        if not c.get("twitter_username"):
+            bad.append(T("δεν δηλώνει X", "no X account listed")); score -= 1
+        took = self.db.q("SELECT COUNT(DISTINCT COALESCE(w.grp, w.address)) FROM events e JOIN wallets w ON w.address=e.address WHERE e.kind='mint' AND e.slug=?", (slug,))[0][0]
+        if took:
+            good.append(T(f"έκαναν mint {many(took, 'trader', 'traders')} σου", f"{many(took, 'trader', 'traders')} I follow minted")); score += min(took, 2)
+        who, facts, plus, minus, extra = self.dev(slug, who)
+        good, bad, score = good + plus, bad + minus, score + extra
+
+        yes, wait, no = T("👍 αξίζει να το δεις", "👍 worth a look"), T("👀 περίμενε να δεις τιμή μετά το mint", "👀 wait and see the price after the mint"), T("✋ άσ' το", "✋ skip")
+        head = []
+        if free:
+            head.append(T("🆓 Δωρεάν φάση: ", "🆓 Free phase: ") + (T("αξίζει αν είσαι στη λίστα, ρισκάρεις μόνο gas", "worth it if you can, you only risk gas") if score >= 0 else T("αν μπορείς πάρε, αλλά μην περιμένεις πολλά", "take it if you can, but do not expect much")))
+        if paid:
+            head.append(T("💵 Με πληρωμή: ", "💵 Paid phase: ") + (T("👛 πάνω από το όριό σου", "👛 over my budget") if ask and ask > self.budget else yes if score >= 2 else wait if score >= 0 else no))
+        out = [f"🔎 <b>{coll_link(slug)}</b> ({esc(chain)})"] + [f"<b>{x}</b>" for x in head] + ["", T("<b>📅 Mint</b>, ώρα του bot", "<b>📅 Mint</b>, my time")]
+        for start, _, label, price, most, n in stages:
+            out.append(f"• {when(start)}: {esc(label)}, <b>{cost(price)}</b>" + (T(f", έως {most}", f", max {most}") if most else "") + (T(f", {n:,} wallets στη λίστα", f", {n:,} wallets listed") if n else ""))
+        out.append(T(f"Έχουν βγει {done:,}" + (f" από {supply:,}" if supply else ""), f"Minted {done:,}" + (f" of {supply:,}" if supply else "")))
+        try:
+            gas = self.prices.usd(int(self.chain.rpc(chain, "eth_gasPrice", []), 16) * 150000 / 1e18, coin)
+            out.append(T("Gas: ", "Gas: ") + (T("σχεδόν τίποτα", "almost nothing") if gas < .02 else T(f"γύρω στα {money(gas)} τώρα", f"about {money(gas)} now")))
+        except (ApiError, TypeError, ValueError):
+            pass
+        if lists:
+            out.append(T("Αν είσαι σε λίστα δεν το βλέπω, δες το στη σελίδα του OpenSea.", "I cannot see if you are on a list, check the OpenSea page."))
+        if good:
+            out += ["", T("<b>Καλά</b>", "<b>Good</b>")] + ["✅ " + x for x in good]
+        if bad:
+            out += ["", T("<b>Πρόσεξε</b>", "<b>Careful</b>")] + ["⚠️ " + x for x in bad]
+        if old:
+            out += ["", T("<b>Οι προηγούμενές του σήμερα</b>", "<b>Their earlier ones today</b>")] + [f"• {coll_link(g)}: " + (money(f) if f else T("χωρίς τιμή", "no price")) + ", " + T(many(n, "πώληση", "πωλήσεις") + " σε 30 μέρες", many(n, "sale", "sales") + " in 30 days") for g, f, n in old]
+        out += ["", T("<b>👤 Ποιος το έφτιαξε</b>", "<b>👤 Who made it</b>")] + facts
+        x = c.get("twitter_username") or ""
+        x = x if re.fullmatch(r"\w{1,15}", x) else ""
+        links = ([f'<a href="https://x.com/{x}">X</a>'] if x else []) + ([f'<a href="{esc(c["project_url"])}">site</a>'] if (c.get("project_url") or "").startswith("https://") else [])
+        out += ["", T("Κοίτα και μόνη σου: ", "Look for yourself: ") + " · ".join(links)] if links else []
+        out += ["", f'🧠 <a href="{esc(self.ask_grok(slug, x, who))}">' + T("Ρώτα το Grok για το X και τον dev", "Ask Grok about their X and the dev") + "</a>"]
+        return "\n".join(out) + T("\n\nΒγαίνει από κανόνες, δεν ξέρω αν θα ανέβει. Εσύ αποφασίζεις.", "\n\nThis comes from fixed rules, I cannot know if it will go up. I decide.")
+
     def ask_grok(self, slug, x, who):
         """X cannot be read by a bot for free. Grok sees it, so the question is handed over ready."""
         text = (f"Research this NFT project before I decide. X account: @{x}. " if x else "Research this NFT project before I decide. ") + (
@@ -1656,6 +1821,9 @@ class Bot:
         now, total = time.time(), st.get("total") or {}
         day = next((i for i in st.get("intervals") or [] if i.get("interval") == "one_day"), {})
         floor = self.prices.usd(float(total.get("floor_price") or 0), total.get("floor_price_symbol"))
+        d = self.drop_of(slug)
+        if d:
+            return self.c_mint(slug, d, c, floor)
         fee = min(.5, sum(float(f.get("fee") or 0) for f in c.get("fees") or []) / 100)
         supply, owners, sales = int(c.get("total_supply") or 0), int(total.get("num_owners") or 0), day.get("sales")
         chain = next((x.get("chain") for x in c.get("contracts") or [] if x.get("chain")), "")
@@ -1700,6 +1868,8 @@ class Bot:
             bad.append(T(f"{sales:,.0f} πωλήσεις το 24ωρο, αλλά μόλις βγήκε, η κίνηση μπορεί να σβήσει", f"{sales:,.0f} sales in 24h, but it just launched, this can fade"))
         elif sales is not None and sales >= 20:
             good.append(T(f"πουλιέται εύκολα, {sales:,.0f} πωλήσεις το 24ωρο", f"easy to sell, {sales:,.0f} sales in 24h")); score += 1
+        elif not supply:
+            bad.append(T("δεν έχει βγει ακόμη κανένα NFT, δεν μπορώ να κρίνω πωλήσεις", "no NFT is out yet, I cannot judge sales"))
         elif sales is not None and sales < 5:
             bad.append(T(f"δύσκολα θα το πουλήσεις, {many(sales, 'πώληση', 'πωλήσεις')} το 24ωρο", f"hard to sell, {many(sales, 'sale', 'sales')} in 24h")); score -= 2
         if move is not None and move > .4:
