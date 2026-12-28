@@ -275,6 +275,88 @@ class Prices:
         return amount * p if p else None
 
 
+class Chain:
+    """Public blockchain data, no key: who is a contract, what a mint cost, how a linked token is doing."""
+    RPC = {"ethereum": "https://ethereum-rpc.publicnode.com", "base": "https://mainnet.base.org", "ink": "https://rpc-gel.inkonchain.com",
+           "robinhood": "https://rpc.mainnet.chain.robinhood.com", "ape_chain": "https://rpc.apechain.com",
+           "megaeth": "https://mainnet.megaeth.com/rpc", "monad": "https://rpc.monad.xyz"}
+    COIN = {"ape_chain": "APE", "monad": "MON"}      # the rest pay in ETH
+
+    def __init__(self):
+        self.s = requests.Session()
+        self.kinds = {}
+
+    def rpc(self, chain, method, params):
+        """The answer, or ApiError. A contract that refuses a question gives None."""
+        url = os.getenv("RPC_" + chain.upper()) or self.RPC.get(chain)
+        if not url:
+            raise ApiError(0, "no RPC for " + chain)
+        for attempt in range(2):
+            try:
+                r = self.s.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=12)
+                if r.status_code == 200:
+                    d = r.json()
+                    if "result" in d:
+                        return d["result"]
+                    if method == "eth_call" and "revert" in str(d.get("error")).lower():
+                        return None
+            except (requests.RequestException, ValueError):
+                pass
+            time.sleep(1 + attempt)
+        raise ApiError(0, "RPC " + chain)
+
+    def ask(self, chain, address, selector):
+        got = self.rpc(chain, "eth_call", [{"to": address, "data": selector}, "latest"])
+        return got if isinstance(got, str) and len(got) >= 66 else None
+
+    def text(self, chain, address, selector):
+        got = self.ask(chain, address, selector)
+        try:
+            raw = bytes.fromhex(got[2:])
+            return raw[64:64 + int.from_bytes(raw[32:64], "big")].decode().strip()[:40]
+        except (TypeError, ValueError):
+            return ""
+
+    def is_contract(self, chain, address):
+        """True for a pool, a vault or a swap desk. Smart wallets have code too, but there is a person behind them."""
+        key = (chain, address)
+        if key not in self.kinds:
+            code = self.rpc(chain, "eth_getCode", [address, "latest"]) or "0x"
+            self.kinds[key] = not (code in ("0x", "0x0") or code.startswith("0xef0100")             # plain wallet, or EIP-7702
+                                   or self.ask(chain, address, "0xe75235b8")                         # Safe: getThreshold()
+                                   or self.ask(chain, address, "0xb0d691fe"))                        # ERC-4337: entryPoint()
+        return self.kinds[key]
+
+    def twin(self, chain, address):
+        """The token of an NFT that is half token (DN404: baseERC20()), or ''."""
+        try:
+            got = self.ask(chain, address, "0x97e5311c") if address else None
+        except ApiError:
+            got = None
+        return "0x" + got[26:66].lower() if got and int(got[2:66], 16) else ""
+
+    def paid(self, chain, tx):
+        """Coins sent with a transaction, None if not found."""
+        t = self.rpc(chain, "eth_getTransactionByHash", [tx])
+        return int(t.get("value") or "0x0", 16) / 1e18 if isinstance(t, dict) else None
+
+    def token(self, chain, address):
+        """The busiest market of a token, from DEX Screener. None if it does not trade."""
+        try:
+            r = self.s.get(f"https://api.dexscreener.com/latest/dex/tokens/{address}", timeout=12)
+            pairs = r.json().get("pairs") or [] if r.status_code == 200 else []
+        except (requests.RequestException, ValueError):
+            return None
+        names = {"ape_chain": "apechain"}
+        pairs = [x for x in pairs if ((x.get("baseToken") or {}).get("address") or "").lower() == address and x.get("chainId") == names.get(chain, chain)]
+        if not pairs:
+            return None
+        x = max(pairs, key=lambda x: float((x.get("liquidity") or {}).get("usd") or 0))
+        move = x.get("priceChange") or {}
+        return {"symbol": (x["baseToken"].get("symbol") or "?")[:15], "price": float(x.get("priceUsd") or 0), "liq": float((x.get("liquidity") or {}).get("usd") or 0),
+                "h1": move.get("h1"), "h24": move.get("h24"), "url": x.get("url") or ""}
+
+
 class Telegram:
     def __init__(self, token, chat):
         self.base, self.chat = f"https://api.telegram.org/bot{token}/", str(chat)
@@ -378,6 +460,11 @@ def offer_price(o):
         return None, ""
 
 
+def is_mint(ev):
+    """OpenSea sends a mint as a transfer from the wallet to itself, with transfer_type mint."""
+    return "mint" in (ev.get("event_type"), ev.get("transfer_type")) or (ev.get("event_type") == "transfer" and (ev.get("from_address") or "").lower() == ZERO)
+
+
 def parse(ev, wallet, chain, prices):
     """OpenSea event -> our record, or None if not relevant."""
     nft = ev.get("nft") or ev.get("asset") or {}
@@ -392,7 +479,7 @@ def parse(ev, wallet, chain, prices):
         if buyer == seller or wallet not in (buyer, seller):
             return None
         side = "buy" if buyer == wallet else "sell"
-    elif kind == "mint" or (kind == "transfer" and (ev.get("from_address") or "").lower() == ZERO):
+    elif is_mint(ev):
         if (ev.get("to_address") or wallet).lower() != wallet:
             return None
         side = "mint"
@@ -528,6 +615,7 @@ def find_flippers(events, prices, budget, min_flips=3):
 class Bot:
     def __init__(self, sea, tg, store, prices):
         self.sea, self.tg, self.db, self.prices = sea, tg, store, prices
+        self.chain = Chain()
         self.fails, self.warned, self.last_ok, self.errors, self.symbols = 0, False, 0, [], {}
         self.icon, self.lookups = "", 0      # last verdict, for the journal
         self.page, self.waiting, self.mine_lock = MAIN, None, threading.Lock()
@@ -562,7 +650,7 @@ class Bot:
                                           "(SELECT COALESCE(grp, address) FROM wallets WHERE address=?)", (wallet,))}
         for ev in raw:
             # Left the wallet with no sale listed: look at the NFT itself in case it was sold.
-            if (not first and ev.get("event_type") == "transfer" and (ev.get("from_address") or "").lower() == wallet
+            if (not first and ev.get("event_type") == "transfer" and not is_mint(ev) and (ev.get("from_address") or "").lower() == wallet
                     and ev.get("transaction") not in known_tx):
                 if self.db.q("SELECT 1 FROM events WHERE address=? AND kind='sell' AND tx=? LIMIT 1", (wallet, ev.get("transaction"))):
                     continue
@@ -1454,6 +1542,83 @@ class Bot:
             pass
         return who, facts, good, bad, score
 
+    def top_wallets(self, chain, holders, supply):
+        """Share of the 10 biggest wallets, and what sits in contracts: [(address, how many, name)]. Third value: could it check?"""
+        people, places, burned, sure = [], [], 0, True
+        for h in holders[:30]:
+            a, n = (h.get("address") or "").lower(), int(h.get("quantity") or 0)
+            if len(people) >= 10:
+                break
+            if a in (ZERO, "0x" + "0" * 36 + "dead"):
+                burned += n
+                continue
+            try:
+                if sure and self.chain.is_contract(chain, a):
+                    places.append((a, n, self.chain.text(chain, a, "0x06fdde03")))
+                    continue
+            except ApiError:
+                sure = False
+            people.append(n)
+        free = supply - burned - sum(n for _, n, _ in places)
+        return (sum(people) / free if people and free > 0 else None), places, sure
+
+    def mint_cost(self, evs, chain, most=30):
+        """What the mints of these events cost per item, in $, one number per transaction. None when nothing could be read."""
+        txs = defaultdict(int)
+        for e in evs:
+            tx = e.get("transaction") or ""
+            tx = (tx.get("hash") or tx.get("transaction_hash") or "") if isinstance(tx, dict) else tx
+            if tx and is_mint(e):
+                txs[tx] += int(e.get("quantity") or 1)
+        out, step = [], max(1, len(txs) // most)
+        try:
+            for tx in list(txs)[::step][:most]:
+                got = self.prices.usd(self.chain.paid(chain, tx), self.chain.COIN.get(chain, "ETH"))
+                if got is not None:
+                    out.append(got / txs[tx])
+        except ApiError:
+            pass
+        if len(out) < 1:
+            return None
+        paid = [x for x in out if x > 0]
+        # A zero can also be a mint paid through a smart wallet, so zeros count only when nearly all are zero.
+        return paid if len(paid) > len(out) * .2 else [0.0] * len(out)
+
+    def mint_sample(self, slug, chain, created):
+        """Mints from five moments between the start and the last one, so that an auction is not judged by its end."""
+        def page(extra):
+            return self.sea.events(f"/events/collection/{slug}", [("event_type", "mint"), ("limit", 50)] + extra, pages=1)[0]
+        try:
+            evs = page([])
+            stamps = [e.get("event_timestamp") or 0 for e in evs]
+            if len(evs) >= 50 and created and max(stamps) > created:
+                span = max(stamps) - created
+                for i in range(1, 5):
+                    evs += page([("before", int(created + span * i / 5))])
+        except ApiError:
+            return None
+        return self.mint_cost({str(e.get("transaction")) + str((e.get("nft") or {}).get("identifier")): e for e in evs}.values(), chain)
+
+    def entry(self, address, slug, chain):
+        """What a trader paid for this collection: ', bought 5 at about $12, minted 15 at about $3'"""
+        try:
+            evs = self.sea.events(f"/events/accounts/{address}", [("collection", slug), ("event_type", "sale"), ("event_type", "mint"), ("limit", 200)], pages=1)[0]
+        except ApiError:
+            return ""
+        evs = [e for e in evs if (e.get("nft") or {}).get("collection") == slug]
+        bought = [(self.prices.usd(*payment(e)), int(e.get("quantity") or 1)) for e in evs if e.get("event_type") == "sale" and (e.get("buyer") or "").lower() == address]
+        minted = [e for e in evs if is_mint(e) and (e.get("to_address") or address).lower() == address]
+        out = ""
+        if bought and all(u is not None for u, _ in bought):
+            n = sum(q for _, q in bought)
+            each = money(sum(u for u, _ in bought) / n)
+            out += T(f", αγόρασε {n} γύρω στα {each}", f", bought {n} at about {each}")
+        if minted:
+            n, cost = sum(int(e.get("quantity") or 1) for e in minted), self.mint_cost(minted, chain, 10)
+            each = "" if not cost or not any(cost) else T(" γύρω στα ", " at about ") + money(statistics.mean(cost))
+            out += T(f", έκανε mint {n}{each}", f", minted {n}{each}")
+        return out
+
     def ask_grok(self, slug, x, who):
         """X cannot be read by a bot for free. Grok sees it, so the question is handed over ready."""
         text = (f"Research this NFT project before I decide. X account: @{x}. " if x else "Research this NFT project before I decide. ") + (
@@ -1504,12 +1669,15 @@ class Bot:
             holders = self.sea.get(f"/collections/{slug}/holders", [("limit", 100)]).get("holders") or []
         except ApiError:
             holders = []
-        top = sum(int(h.get("quantity") or 0) for h in holders[:10]) / supply if supply and holders else None
+        top, places, sure = self.top_wallets(chain, holders, supply) if supply and holders else (None, [], True)
+        base = next(((x.get("address") or "").lower() for x in c.get("contracts") or [] if x.get("address")), "")
+        coins = [k for k in (self.chain.token(chain, a) for a in dict.fromkeys([base, self.chain.twin(chain, base)] + [a for a, _, _ in places[:3]]) if a) if k]
         names = dict(self.db.q("SELECT address, label FROM wallets"))
-        hold = defaultdict(int)
+        hold, where = defaultdict(int), {}
         for h in holders:
             if (h.get("address") or "").lower() in names:
                 hold[names[h["address"].lower()]] += int(h.get("quantity") or 0)
+                where.setdefault(names[h["address"].lower()], h["address"].lower())
         # Whoever sold as many as they bought is already out: not counted as a buyer.
         net = self.db.q("SELECT COALESCE(w.grp, w.address), SUM(CASE e.kind WHEN 'buy' THEN e.qty ELSE -e.qty END), SUM(e.kind='sell') FROM events e JOIN wallets w "
                         "ON w.address=e.address WHERE e.kind IN ('buy','sell') AND e.slug=? AND e.chain=? AND e.ts>=? GROUP BY 1", (slug, chain, int(now) - WINDOW))
@@ -1520,8 +1688,17 @@ class Bot:
         except ValueError:
             age = None
 
+        try:
+            born = time.mktime(time.strptime((c.get("created_date") or "")[:10], "%Y-%m-%d"))
+        except ValueError:
+            born = 0
+        cost = self.mint_sample(slug, chain, born) if chain else None
+        mint = statistics.mean(cost) if cost else None
+
         good, bad, score = [], [], 0
-        if sales is not None and sales >= 20:
+        if sales is not None and sales >= 20 and age is not None and age <= 2:
+            bad.append(T(f"{sales:,.0f} πωλήσεις το 24ωρο, αλλά μόλις βγήκε, η κίνηση μπορεί να σβήσει", f"{sales:,.0f} sales in 24h, but it just launched, this can fade"))
+        elif sales is not None and sales >= 20:
             good.append(T(f"πουλιέται εύκολα, {sales:,.0f} πωλήσεις το 24ωρο", f"easy to sell, {sales:,.0f} sales in 24h")); score += 1
         elif sales is not None and sales < 5:
             bad.append(T(f"δύσκολα θα το πουλήσεις, {many(sales, 'πώληση', 'πωλήσεις')} το 24ωρο", f"hard to sell, {many(sales, 'sale', 'sales')} in 24h")); score -= 2
@@ -1542,7 +1719,16 @@ class Bot:
         elif supply and owners and owners / supply < .2:
             bad.append(T(f"την κρατάνε λίγοι, {owners:,} κάτοχοι για {supply:,}", f"few holders, {owners:,} for {supply:,}")); score -= 1
         if top and top > .3:
-            bad.append(T(f"οι 10 μεγαλύτεροι έχουν το {top:.0%}, μπορούν να ρίξουν την τιμή", f"the top 10 hold {top:.0%}, they can sink the price")); score -= 1
+            bad.append(T(f"οι 10 μεγαλύτεροι έχουν το {top:.0%}, μπορούν να ρίξουν την τιμή", f"the top 10 hold {top:.0%}, they can sink the price")
+                       + ("" if sure else T(" (ίσως μετράω και συμβόλαια, δεν μπόρεσα να το ελέγξω)", " (may include contracts, I could not check)"))); score -= 1
+        if mint and floor and floor / mint >= 1.5:
+            bad.append(T(f"όσοι έκαναν mint πλήρωσαν γύρω στα {money(mint)}, τώρα κάνει {floor / mint:.1f}x, έχουν λόγο να πουλήσουν", f"minters paid about {money(mint)}, it now costs {floor / mint:.1f}x that, they have a reason to sell")); score -= 1
+        elif mint == 0 and floor:
+            bad.append(T("το mint ήταν μάλλον δωρεάν, ό,τι πουλήσουν είναι κέρδος", "the mint looks free, any sale is profit for them"))
+        for k in coins:
+            drop = [T(f"{k[h]:+.0f}% σε {t}", f"{k[h]:+.0f}% in {t}") for h, t, low in (("h1", T("1 ώρα", "1h"), -15), ("h24", T("24 ώρες", "24h"), -30)) if isinstance(k[h], (int, float)) and k[h] <= low]
+            if drop:
+                bad.append(T(f"το ${esc(k['symbol'])} πέφτει, {', '.join(drop)}", f"${esc(k['symbol'])} is falling, {', '.join(drop)}")); score -= 1
         if len(recent) >= 50 and buyers / len(recent) < .25:
             bad.append(T(f"ύποπτη κίνηση, μόνο {many(buyers, 'αγοραστής', 'αγοραστές')} στις {len(recent)} τελευταίες πωλήσεις", f"odd activity, only {many(buyers, 'buyer', 'buyers')} in the last {len(recent)} sales")); score -= 2
         if not c.get("twitter_username"):
@@ -1554,6 +1740,9 @@ class Bot:
         if sell:
             bad.append(T(f"πουλάνε {sell} από τους traders σου", f"{sell} of my traders are selling") if sell > 1 else T("ένας trader σου πουλάει", "one of my traders is selling")); score -= min(sell, 2)
         who, facts, plus, minus, extra = self.dev(slug, c.get("owner"))
+        if mint and supply and not coins:      # with a token the price keeps moving, a total would be wrong
+            facts.append(T(f"Το mint μάζεψε το πολύ γύρω στα {money(mint * supply)} (από δείγμα {len(cost)} mints). Δεν βλέπω πόσα πήρε ο dev.",
+                           f"The mint took in at most about {money(mint * supply)} (from a sample of {len(cost)} mints). I cannot see how much the dev got."))
         good, bad, score = good + plus, bad + minus, score + extra
         if not floor:
             head = T("❔ Δεν πουλιέται κανένα τώρα", "❔ None for sale right now")
@@ -1574,8 +1763,14 @@ class Bot:
             out += ["", T("<b>Καλά</b>", "<b>Good</b>")] + ["✅ " + x for x in good]
         if bad:
             out += ["", T("<b>Πρόσεξε</b>", "<b>Careful</b>")] + ["⚠️ " + x for x in bad]
+        tied = [T(f"{n / supply:.0%} είναι μέσα σε συμβόλαιο" + (f" ({esc(name)})" if name else "") + ": swap, staking ή pool, όχι φάλαινα",
+                  f"{n / supply:.0%} sits in a contract" + (f" ({esc(name)})" if name else "") + ": swap, staking or pool, not a whale") for _, n, name in places if n / supply >= .02]
+        tied += [T("Δένεται με το ", "Linked to ") + (f'<a href="{esc(k["url"])}">${esc(k["symbol"])}</a>' if k["url"].startswith("https://") else f"${esc(k['symbol'])}")
+                 + T(f", {money(k['price'])}, ρευστότητα {money(k['liq'])}. Αν πέσει αυτό, μπορεί να πέσει και το NFT", f", {money(k['price'])}, liquidity {money(k['liq'])}. If it drops, the NFT can drop too") for k in coins]
+        if tied:
+            out += ["", T("<b>Τι κρύβεται από πίσω</b>", "<b>Behind it</b>")] + ["🔗 " + x for x in tied]
         out += ["", T("<b>👤 Ποιος το έφτιαξε</b>", "<b>👤 Who made it</b>")] + facts
-        people = self.doers(chain, slug, "buy") + self.doers(chain, slug, "sell") + [f"🎒 {esc(k)} " + T(f"κρατάει {v}", f"holds {v}") for k, v in sorted(hold.items(), key=lambda x: -x[1])[:5]]
+        people = self.doers(chain, slug, "buy") + self.doers(chain, slug, "sell") + [f"🎒 {esc(k)} " + T(f"κρατάει {v}", f"holds {v}") + (self.entry(where[k], slug, chain) if i < 3 else "") for i, (k, v) in enumerate(sorted(hold.items(), key=lambda x: -x[1])[:5])]
         if people:
             out += ["", T("<b>Οι traders σου</b>", "<b>My traders</b>")] + people
         mine = self.db.q("SELECT n FROM mine WHERE slug=?", (slug,))
