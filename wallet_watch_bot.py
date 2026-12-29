@@ -682,6 +682,7 @@ class Bot:
         self.icon, self.lookups = "", 0      # last verdict, for the journal
         self.page, self.waiting, self.mine_lock = MAIN, None, threading.Lock()
         LANG[0] = store.setting("lang", os.getenv("BOT_LANG", "en"))
+        self.plain_moves = set()            # my transactions that are not a buy, a sell or a mint
         self.off, self.told = {}, set()     # (wallet, chain) OpenSea rejects, and what we already reported
 
     @property
@@ -1509,13 +1510,109 @@ class Bot:
                     if e.status not in (400, 404):
                         raise
                     evs = []
-                for ev in sorted(evs, key=lambda e: e.get("event_timestamp") or 0):
+                evs = sorted(evs, key=lambda e: e.get("event_timestamp") or 0)
+                done = self.my_other(evs, w, c, mine)
+                if done is None:
+                    return
+                for ev in evs:
                     chain = ev.get("chain") or c or "ethereum"
+                    if ev.get("transaction") in done:
+                        continue
                     if ev.get("event_type") == "transfer":
                         ev = self.sale_behind(ev, w, chain, mine)
                     if ev and not self.my_move(ev, w, chain):
                         return
                 self.db.set(key, now)
+
+    def my_other(self, evs, w, c, mine):
+        """What OpenSea does not call a sale: your own mints, an NFT that came with a token you swapped for, and one NFT turned into another.
+        Gives back the transactions it dealt with, or None if Telegram did not answer."""
+        txs, done, swaps, base = {}, set(), None, STABLE | set(COINS)
+        sales = {e.get("transaction") for e in evs if e.get("event_type") == "sale"}
+        for ev in evs:
+            tx, nft = ev.get("transaction") or "", ev.get("nft") or {}
+            if ev.get("event_type") not in ("transfer", "mint") or not isinstance(tx, str) or not tx or tx in sales or not nft.get("contract") or nft.get("identifier") is None:
+                continue
+            src, dst, mint = (ev.get("from_address") or "").lower(), (ev.get("to_address") or "").lower(), is_mint(ev)
+            if not mint and src in mine and dst in mine:
+                continue
+            t = txs.setdefault(tx, {"chain": ev.get("chain") or c or "ethereum", "ts": int(ev.get("event_timestamp") or 0), "in": {}, "out": {}, "mint": False})
+            item = f"{nft['contract'].lower()}/{nft['identifier']}", nft.get("collection") or "", nft.get("name") or f"#{nft['identifier']}", int(ev.get("quantity") or 1)
+            if mint or dst == w:
+                t["in"][item[0]] = item
+                t["mint"] = t["mint"] or mint
+            elif src == w:
+                t["out"][item[0]] = item
+        for tx, t in txs.items():
+            key, age, chain = f"did|{w}|{tx}", time.time() - t["ts"], t["chain"]
+            if self.db.setting(key):
+                done.add(tx)
+                continue
+            if key in self.plain_moves:
+                continue
+            r = self.chain.rpc(chain, "eth_getTransactionReceipt", [tx]) if chain in self.chain.RPC else None
+            if not isinstance(r, dict) or (r.get("from") or "").lower() not in mine:      # sent by somebody else: gifts, spam, sales
+                if age > 900:
+                    self.plain_moves.add(key)
+                continue
+            if swaps is None:
+                swaps = {}
+                for a in self.sea.swaps(w):
+                    if a.get("type") == "swap":
+                        swaps[a.get("transaction_hash")] = a
+            a, got, gone = swaps.get(tx), list(t["in"].values()), list(t["out"].values())
+            what, usd = "", None
+            if a:
+                x, y = a.get("from_token") or {}, a.get("to_token") or {}
+                try:
+                    usd = float((x if got else y).get("amount_usd") or 0) or None
+                except ValueError:
+                    pass
+                if got and self.token_name(x, a).upper() in base:
+                    what = "buy"
+                elif gone and not got and self.token_name(y, a).upper() in base:
+                    what = "sell"
+            elif got and len(got) == len(gone):
+                what = "turn"
+            elif got and not gone and t["mint"]:
+                coin = any(len(l.get("topics") or []) == 3 and l["topics"][0].lower() == TRANSFER and "0x" + l["topics"][2][-40:].lower() == w for l in r.get("logs") or [])
+                if coin and age < 900:          # came with a token, the swap is not listed yet
+                    done.add(tx)
+                    continue
+                what, paid = "mint", self.chain.paid(chain, tx)
+                usd = None if paid is None else self.prices.usd(paid, self.chain.COIN.get(chain, "ETH"))
+            if not what:
+                if age > 900:
+                    self.plain_moves.add(key)
+                continue
+            side, items = "sell" if what == "sell" else "buy", gone if what == "sell" else got
+            each = usd / len(items) if usd is not None else None
+            names = ", ".join(f"{esc(i[2])}" for i in items[:4]) + (f" +{len(items) - 4}" if len(items) > 4 else "")
+            slug = items[0][1]
+            if what == "turn":
+                text = T("🔄 <b>Άλλαξες NFT</b> ", "🔄 <b>You turned one NFT into another</b> ") + f"{coll_link(gone[0][1])} → {coll_link(slug)}, {names}"
+            else:
+                text = {"buy": T("⚡ <b>Αγόρασες</b> ", "⚡ <b>You bought</b> "), "sell": T("💸 <b>Πούλησες</b> ", "💸 <b>You sold</b> "), "mint": T("✨ <b>Έκανες mint</b> ", "✨ <b>You minted</b> ")}[what]
+                text += f"{names}, {coll_link(slug)}\n{esc(chain)} · {ago(t['ts'])} · " + (T("δωρεάν", "free") if usd == 0 else money(usd))
+                if a:
+                    text += T(f"\nΜέσω του token {esc(self.token_name(y if what == 'buy' else x, a))}", f"\nThrough the {esc(self.token_name(y if what == 'buy' else x, a))} token")
+            if age < 3600 and not self.tg.send(text):
+                return None
+            if what == "turn":          # what you paid goes along with the new one
+                for old, new in zip(sorted(gone), sorted(got)):
+                    self.db.q("UPDATE trades SET slug=?, token=? WHERE id=(SELECT id FROM trades WHERE side='buy' AND chain=? AND token=? ORDER BY ts DESC LIMIT 1)", (new[1], new[0], chain, old[0]))
+            else:
+                for token, g, _, _ in items:
+                    self.db.q("INSERT OR IGNORE INTO trades VALUES(?,?,?,?,?,?,?,?)", (f"{w}|{side}|{tx}|{token}|", t["ts"], chain, g, token, side, each, None))
+            if t["ts"] > float(self.db.setting("mine_at", 0)):
+                for n, group in ((1, got), (-1, gone)):
+                    for _, g, _, q in group:
+                        self.db.q("INSERT OR IGNORE INTO mine VALUES(?,0)", (g,))
+                        self.db.q("UPDATE mine SET n=MAX(0, n+?) WHERE slug=?", (n * q, g))
+                self.db.q("DELETE FROM mine WHERE n=0")
+            self.db.set(key, 1)
+            done.add(tx)
+        return done
 
     def sale_behind(self, ev, w, chain, mine):
         """OpenSea leaves some buys out of the wallet's sales and shows only the transfer. The sale is there on the NFT itself."""
@@ -2524,6 +2621,25 @@ class Bot:
         return ("\n".join(t for _, t in out) + "\n\n" + T("⭐ κερδίζει με ποσά σαν τα δικά σου · 💰 κερδίζει αλλά με ακριβά · ❌ δεν κερδίζει\n90 μέρες, πριν τα fees. Όσα κρατάει ακόμη δεν μετράνε σαν χασούρα.",
                 "⭐ wins in my budget · 💰 wins but expensive · ❌ does not win\n90 days, before fees. Unsold items are not counted as losses."))
 
+    def mine_now(self):
+        """[(collection, how many, price)], best first. The ones worth most get a fresh price."""
+        def rows():
+            old = self.db.q("SELECT m.slug, m.n, f.usd FROM mine m LEFT JOIN floors f ON f.slug=m.slug")
+            fresh = {k[4:]: float(v) for k, v in self.db.q("SELECT k, v FROM settings WHERE k LIKE 'now|%'")}
+            got = [(g, n, fresh.get(g, usd)) for g, n, usd in old]
+            return sorted([r for r in got if r[2] is not None], key=lambda r: -r[1] * r[2])
+        lately = [g for (g,) in self.db.q("SELECT DISTINCT t.slug FROM trades t JOIN mine m ON m.slug=t.slug WHERE t.ts>?", (int(time.time()) - 3 * 86400,))]
+        for slug in list(dict.fromkeys([r[0] for r in rows()[:8]] + lately[:4])):
+            try:
+                floor, sym, _ = self.sea.stats(slug)
+            except ApiError as e:
+                log.warning("price %s: %s", slug, e)
+                continue
+            usd = self.prices.usd(floor, sym) if floor else None
+            if usd:
+                self.db.set(f"now|{slug}", usd)
+        return rows()
+
     def c_me(self, arg):
         if arg:
             name = arg.split()[0].rstrip("/").split("/")[-1]
@@ -2549,7 +2665,7 @@ class Bot:
         wallets = len([w for w in (self.db.setting("my_wallets") or "").split(",") if w])
         out = [T(f"🙋 <b>{OWNER}, αυτά είναι τα δικά σου</b>", f"🙋 <b>{OWNER}'s NFTs</b>"),
                T(f"Προφίλ {me}: {total} NFT σε {kinds} συλλογές, από {wallets} wallets", f"Profile {me}: {total} NFTs in {kinds} collections, from {wallets} wallets")]
-        rows = self.db.q("SELECT m.slug, m.n, f.usd FROM mine m JOIN floors f ON f.slug=m.slug ORDER BY f.usd*m.n DESC")
+        rows = self.mine_now()
         if rows:
             worth = money(sum(n * (usd or 0) for _, n, usd in rows))
             out.append(T(f"Αξία περίπου {worth}, αν πουλιόταν το καθένα στη φθηνότερη τιμή του", f"Worth about {worth} at the lowest asking prices"))
