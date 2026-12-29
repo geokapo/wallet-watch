@@ -1774,6 +1774,16 @@ class Bot:
         left = int(d.get("max_supply") or 0) - int(d.get("total_supply") or 0)
         return d if (d.get("active_stage") or d.get("next_stage")) and (left > 0 or not d.get("max_supply")) else None
 
+    def minters(self, slug):
+        """How many of the traders minted it themselves, and how many were only sent one."""
+        self.rejudge(slug)
+        return [self.db.q("SELECT COUNT(DISTINCT COALESCE(w.grp, w.address)) FROM events e JOIN wallets w ON w.address=e.address WHERE e.kind=? AND e.slug=?", (k, slug))[0][0]
+                for k in ("mint", "gift")]
+
+    def sent_line(self, given):
+        return T(f"έστειλαν NFT σε {many(given, 'trader', 'traders')} σου, ΔΕΝ το αγόρασαν. Οι κάτοχοι δεν δείχνουν ζήτηση",
+                 f"{many(given, 'trader', 'traders')} I follow were sent one, they did NOT buy. The holder count is not demand")
+
     def c_mint(self, slug, d, c, floor):
         """A mint that is open or coming, free or paid. Measured facts and fixed rules, not a prediction."""
         chain, now, coin = d.get("chain") or "", time.time(), self.chain.COIN.get(d.get("chain"), "ETH")
@@ -1829,12 +1839,9 @@ class Bot:
             bad.append(T(f"υψηλά fees όταν πουλήσεις, {fee:.1%}", f"high fees when you sell, {fee:.1%}")); score -= 1
         if not c.get("twitter_username"):
             bad.append(T("δεν δηλώνει X", "no X account listed")); score -= 1
-        self.rejudge(slug)
-        took, given = (self.db.q("SELECT COUNT(DISTINCT COALESCE(w.grp, w.address)) FROM events e JOIN wallets w ON w.address=e.address WHERE e.kind=? AND e.slug=?", (k, slug))[0][0]
-                       for k in ("mint", "gift"))
+        took, given = self.minters(slug)
         if given:
-            bad.append(T(f"έστειλαν NFT σε {many(given, 'trader', 'traders')} σου χωρίς να το αγοράσουν, οι owners δεν δείχνουν ζήτηση",
-                         f"{many(given, 'trader', 'traders')} I follow were sent one without buying, the owner count is not demand")); score -= 2
+            bad.append(self.sent_line(given)); score -= 2
         if took:
             good.append(T(f"έκαναν mint {many(took, 'trader', 'traders')} σου", f"{many(took, 'trader', 'traders')} I follow minted")); score += min(took, 2)
         who, facts, plus, minus, extra = self.dev(slug, who)
@@ -1996,6 +2003,9 @@ class Bot:
             good.append(T(f"το αγοράζουν {buy} από τους traders σου", f"{buy} of my traders are buying") if buy > 1 else T("το αγοράζει ένας trader σου", "one of my traders is buying")); score += min(buy, 2)
         if sell:
             bad.append(T(f"πουλάνε {sell} από τους traders σου", f"{sell} of my traders are selling") if sell > 1 else T("ένας trader σου πουλάει", "one of my traders is selling")); score -= min(sell, 2)
+        given = self.minters(slug)[1]
+        if given:
+            bad.insert(0, self.sent_line(given)); score -= 2
         who, facts, plus, minus, extra = self.dev(slug, c.get("owner"))
         if mint and supply and not coins:      # with a token the price keeps moving, a total would be wrong
             facts.append(T(f"Το mint μάζεψε το πολύ γύρω στα {money(mint * supply)} (από δείγμα {len(cost)} mints). Δεν βλέπω πόσα πήρε ο dev.",
