@@ -11,7 +11,7 @@ A Telegram bot that watches NFT traders on OpenSea and tells you what they buy a
 - **Shows your own buys**, usually within a minute or two where you trade often, with the price where you break even. It pings you when you get there
 - **Watches your open offers** and tells you when one is accepted or outbid
 - Messages you when a trader you follow buys, sells, lists or mints. It looks at each one every minute or two
-- **Spots fake buys.** Some creators send free NFTs to known wallets, so trackers think those traders bought. The bot checks who sent the transaction and tells you "did NOT buy, was sent"
+- **Spots fake buys.** Some creators send NFTs to known wallets, so trackers think those traders bought. The bot reads the transaction and tells the story: who paid, how many wallets got one, and whether the money went straight back to the creator
 - Tells you when several of them buy the same collection, with who, how many, at what price and when
 - Reads your own public NFTs and warns you when a trader sells something you hold, or when its price moves 30%. What is worth over $5 is checked about every 10 minutes
 - Saves each verdict with the price, then checks after 1, 3 and 7 days if it was right

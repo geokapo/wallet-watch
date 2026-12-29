@@ -26,6 +26,7 @@ ZERO = "0x" + "0" * 40
 TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"     # ERC-721
 SINGLE = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62"       # ERC-1155
 BATCH = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb"
+DROP = "0xe90cf9cc0a552cf52ea6ff74ece0f1c8ae8cc9ad630d3181f55ac43ca076b7d6"         # SeaDropMint: price, fee and who gets the fee
 ENTRY = {"0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789", "0x0000000071727de22e5e9d8baf0edac6f37da032",   # ERC-4337: one transaction, many people
          "0x4337084d9e255ff0702461cf8895ce9e3b5ff108"}
 log = logging.getLogger("watch")
@@ -293,7 +294,7 @@ class Chain:
 
     def __init__(self):
         self.s = requests.Session()
-        self.kinds, self.gave = {}, {}
+        self.kinds, self.gave, self.loops = {}, {}, {}
 
     def rpc(self, chain, method, params):
         """The answer, or ApiError. A contract that refuses a question gives None."""
@@ -373,6 +374,33 @@ class Chain:
             return "own", False, many_
         # Another sender alone proves nothing: mints from another chain and smart wallets look like that too.
         return "gift" if dev or (many_ >= 3 and not bundled) else "", dev, many_
+
+    def loop(self, chain, tx, contract):
+        """What the sender paid for the mints of an OpenSea drop, and how much of it went back to the sender. None if it cannot be told."""
+        key = (chain, tx, contract)
+        if key not in self.loops:
+            t = self.rpc(chain, "eth_getTransactionReceipt", [tx])
+            if not isinstance(t, dict):
+                return None
+            sender, cost, back, payout = (t.get("from") or "").lower(), 0, 0, {}
+            for x in t.get("logs") or []:
+                top, data = [str(k).lower() for k in x.get("topics") or []], (x.get("data") or "")[2:]
+                if len(top) != 4 or top[0] != DROP or "0x" + top[1][-40:] != contract or len(data) < 256:
+                    continue
+                n, price, bps = (int(data[64 * i:64 * i + 64], 16) for i in (1, 2, 3))
+                shop = (x.get("address") or "").lower()
+                if shop not in payout:
+                    got = self.ask(chain, shop, "0x5cb3c4d3" + "0" * 24 + contract[2:])      # getCreatorPayoutAddress(nft)
+                    payout[shop] = "0x" + got[26:66].lower() if got else ""
+                fee = n * price * bps // 10000
+                cost += n * price
+                back += (fee if "0x" + top[3][-40:] == sender else 0) + (n * price - fee if payout[shop] == sender else 0)
+            sent = self.paid(chain, tx)
+            if len(self.loops) > 2000:
+                self.loops.clear()
+            # Only when the money really came with the sender's own transaction.
+            self.loops[key] = (cost / 1e18, back / 1e18) if cost and sent and sent * 1e18 >= cost * .999 else None
+        return self.loops[key]
 
     def token(self, chain, address):
         """The busiest market of a token, from DEX Screener. None if it does not trade."""
@@ -747,7 +775,42 @@ class Bot:
                 continue
             if e["how"] == "gift":
                 e["kind"] = "gift"
+                try:
+                    e["loop"] = self.chain.loop(e["chain"], e["tx"], e["token"].split("/")[0])
+                except ApiError as x:
+                    log.warning("where the money went %s: %s", e["tx"], x)
         return evs
+
+    def story(self, chain, loop, wide, dev):
+        """Who paid for a gift and where the money went, step by step. Only what the blockchain shows."""
+        who = T("Ο creator", "The creator") if dev else T("Κάποιος άλλος", "Someone else")
+        him = T("στον creator", "the creator") if dev else T("σε αυτόν που το έστειλε", "the sender")
+        cost, back = [self.prices.usd(x, self.chain.COIN.get(chain, "ETH")) for x in loop] if loop else (None, None)
+        to = many(wide, "wallet", "wallets") if wide else T("αυτό το wallet", "this wallet")
+        if not cost:
+            return [T(f"{who} το έστειλε σε {to}.", f"{who} sent it to {to}.")]
+        out = [T(f"1️⃣ {who} πλήρωσε {money(cost)}", f"1️⃣ {who} paid {money(cost)}"),
+               T(f"2️⃣ Τα NFT πήγαν σε {to}, και μοιάζουν με αγοραστές", f"2️⃣ The NFTs went to {to}, so they look like buyers")]
+        share = loop[1] / loop[0]
+        if share >= .99:
+            out += [T(f"3️⃣ Τα {money(cost)} γύρισαν {him}, στην ίδια συναλλαγή", f"3️⃣ The {money(cost)} went straight back to {him}, in the same transaction"),
+                    T("💸 Του κόστισε μόνο το gas", "💸 Real cost: just gas")]
+        elif share > 0:
+            out.append(T(f"3️⃣ Από αυτά, {money(back)} γύρισαν {him}", f"3️⃣ {money(back)} of it went back to {him}"))
+        return out
+
+    def gifts(self, slug, given):
+        """The same story for the answer about a collection, from the newest gift."""
+        out = [T(f"🎁 <b>{many(given, 'trader', 'traders')} σου ΔΕΝ πλήρωσαν γι' αυτό. Τους το έστειλαν.</b>" if given > 1 else "🎁 <b>Ένας trader σου ΔΕΝ πλήρωσε γι' αυτό. Του το έστειλαν.</b>",
+                 f"🎁 <b>{many(given, 'trader', 'traders')} I follow did NOT pay for this. {'They were' if given > 1 else 'It was'} sent {'one' if given > 1 else 'to them'}.</b>")]
+        row = self.db.q("SELECT chain, tx, token, address FROM events WHERE kind='gift' AND slug=? AND tx<>'' ORDER BY ts DESC LIMIT 1", (slug,))
+        try:
+            chain, tx, token, wallet = row[0]
+            _, dev, wide = self.chain.giver(chain, tx, token.split("/")[0], self.family(wallet))
+            out += self.story(chain, self.chain.loop(chain, tx, token.split("/")[0]), wide, dev)
+        except (ApiError, IndexError) as x:
+            log.warning("gift story %s: %s", slug, x)
+        return out
 
     def rejudge(self, slug):
         """Mints of a collection that were stored before anyone looked who paid."""
@@ -770,19 +833,18 @@ class Bot:
         total = sum(e["usd"] for e in evs) if known else None
         own = kind == "mint" and all(e.get("how") == "own" for e in evs)
         verb = {"buy": T("αγόρασε", "bought"), "sell": T("πούλησε", "sold"), "mint": T("έκανε mint", "minted") if own else T("πήρε (mint ή δώρο)", "minted or got"),
-                "gift": T("ΔΕΝ το αγόρασε, του έστειλαν", "did NOT buy, was sent"),
+                "gift": T("ΔΕΝ το πλήρωσε. Του το έστειλαν:", "did NOT pay. Was sent:"),
                 "send": T("έστειλε σε άλλο wallet", "moved to another wallet"), "list": T("έβαλε προς πώληση", "listed for sale")}[kind]
         icon = {"buy": "🟢", "sell": "🔴", "mint": "✨", "gift": "🎁", "send": "📤", "list": "🏷"}[kind]
         lines = [f"{icon} {self.who(wallet, label)} <b>{verb}</b> {n}× {coll_link(slug)}", f"{esc(chain)} · {ago(evs[-1]['ts'])}"]
         if kind == "gift":
             wide, dev = max(e.get("wide") or 0 for e in evs), any(e.get("dev") for e in evs)
-            lines.append((T("Το έστειλε ο creator της συλλογής", "Sent by the collection's creator") if dev else T("Το έστειλε κάποιος άλλος", "Sent by someone else"))
-                         + (T(f", σε {wide} wallets μαζί.", f", to {wide} wallets at once.") if wide > 1 else "."))
+            lines += self.story(chain, next((e["loop"] for e in evs if e.get("loop")), None), wide, dev)
             got = self.people(chain, slug, "gift", wallet)
             if got > 1:
                 lines.append(T(f"Το ίδιο έγινε με {got} από τους traders σου.", f"Same for {got} of my traders."))
-            lines.append(T("⚠️ Μην το μετρήσεις για αγορά. Έτσι μια συλλογή μπορεί να δείχνει πιο δημοφιλής απ' ό,τι είναι.",
-                           "⚠️ This is not a buy. It can make a collection look more popular than it is."))
+            lines.append(T("⚠️ Δεν είναι αγορά. Έτσι μια συλλογή δείχνει πιο δημοφιλής απ' ό,τι είναι.",
+                           "⚠️ This is not a buy. It makes a collection look more popular than it is."))
         elif kind == "mint" and not own and any(e.get("how") == "" for e in evs):
             lines.append(T("Δεν φαίνεται ποιος το πλήρωσε: μπορεί να είναι δώρο, ή δικό του mint από άλλη αλυσίδα.",
                            "Cannot tell who paid: a gift, or their own mint from another chain."))
@@ -1780,10 +1842,6 @@ class Bot:
         return [self.db.q("SELECT COUNT(DISTINCT COALESCE(w.grp, w.address)) FROM events e JOIN wallets w ON w.address=e.address WHERE e.kind=? AND e.slug=?", (k, slug))[0][0]
                 for k in ("mint", "gift")]
 
-    def sent_line(self, given):
-        return T(f"έστειλαν NFT σε {many(given, 'trader', 'traders')} σου, ΔΕΝ το αγόρασαν. Οι κάτοχοι δεν δείχνουν ζήτηση",
-                 f"{many(given, 'trader', 'traders')} I follow were sent one, they did NOT buy. The holder count is not demand")
-
     def c_mint(self, slug, d, c, floor):
         """A mint that is open or coming, free or paid. Measured facts and fixed rules, not a prediction."""
         chain, now, coin = d.get("chain") or "", time.time(), self.chain.COIN.get(d.get("chain"), "ETH")
@@ -1807,45 +1865,55 @@ class Bot:
             return T("σε άλλο token", "in another token") if price is None else money(price) if price else T("δωρεάν", "free")
         free, paid = any(g[3] == 0 for g in stages), [g[3] for g in stages if g[3] != 0]
         ask = max((x for x in paid if x), default=None)
-        good, bad, score = [], [], 0
+        good, bad, score = [], [], 0            # bad: (how serious, text), only the worst are shown
 
         lists, public = sum(g[5] for g in stages if not g[1]), next((g for g in stages if g[1]), None)
         if supply and lists > supply - done:
-            bad.append(T(f"{lists:,} wallets είναι στις λίστες για {supply - done:,} NFT" + (", μπορεί να τελειώσει πριν το public" if public else ", δεν φτάνουν για όλους"),
-                         f"{lists:,} wallets are on the lists for {supply - done:,} NFTs" + (", it may sell out before the public" if public else ", not enough for everyone")))
+            bad.append((5, T(f"{lists:,} wallets είναι στις λίστες για {supply - done:,} NFT" + (", μπορεί να τελειώσει πριν το public" if public else ", δεν φτάνουν για όλους"),
+                         f"{lists:,} wallets are on the lists for {supply - done:,} NFTs" + (", it may sell out before the public" if public else ", not enough for everyone"))))
         if not public:
-            bad.append(T("μόνο για όσους είναι σε λίστα", "only for wallets on a list"))
+            bad.append((5, T("μόνο για όσους είναι σε λίστα", "only for wallets on a list")))
         elif public[4] >= 10:
-            bad.append(T(f"στο public παίρνει ο καθένας έως {public[4]}, λίγοι μπορεί να μαζέψουν πολλά", f"up to {public[4]} each in the public, a few can take many")); score -= 1
+            bad.append((3, T(f"στο public παίρνει ο καθένας έως {public[4]}, λίγοι μπορεί να μαζέψουν πολλά", f"up to {public[4]} each in the public, a few can take many"))); score -= 1
         if supply >= 5000:
-            bad.append(T(f"πολλά κομμάτια ({supply:,}), θέλει πολλούς αγοραστές για να κρατηθεί η τιμή", f"large supply ({supply:,}), it needs many buyers to hold a price")); score -= 1
+            bad.append((4, T(f"πολλά κομμάτια ({supply:,}), θέλει πολλούς αγοραστές για να κρατηθεί η τιμή", f"large supply ({supply:,}), it needs many buyers to hold a price"))); score -= 1
         if ask and supply and not free:
-            bad.append(T(f"αν πουληθούν όλα, μαζεύει έως {money(ask * supply)}", f"if it sells out it takes in up to {money(ask * supply)}"))
-        if floor:
-            top = ask or 0
-            if floor > top * 1.2:
-                good.append(T(f"πουλιέται ήδη στα {money(floor)}, πάνω από το mint", f"it already sells at {money(floor)}, above the mint price")); score += 2
-            else:
-                bad.append(T(f"πουλιέται ήδη στα {money(floor)}, δεν συμφέρει το mint", f"it already sells at {money(floor)}, minting makes no sense")); score -= 3
+            bad.append((2, T(f"αν πουληθούν όλα, μαζεύει έως {money(ask * supply)}", f"if it sells out it takes in up to {money(ask * supply)}")))
+        # What people paid, not what somebody asks: anyone can list at any price.
+        try:
+            paid_now = [u / int(e.get("quantity") or 1) for e in self.sea.events(f"/events/collection/{slug}", [("event_type", "sale"), ("limit", 50)], pages=1)[0]
+                        for u in [self.prices.usd(*payment(e))] if u]
+        except ApiError:
+            paid_now = []
+        real, top = statistics.median(paid_now[:20]) if len(paid_now) >= 5 else None, ask or 0
+        if ask or free:
+            if floor and floor <= top:
+                bad.append((9, T(f"πουλιέται ένα στα {money(floor)}, πιο φθηνά από το mint", f"one is for sale at {money(floor)}, cheaper than minting"))); score -= 3
+            elif real and real <= top:
+                bad.append((9, T(f"πουλιέται γύρω στα {money(real)}, δεν συμφέρει το mint", f"it sells for about {money(real)}, minting makes no sense"))); score -= 3
+            elif real and real > top * 1.2:
+                good.append(T(f"αγοράζεται γύρω στα {money(real)}, πάνω από το mint", f"people pay about {money(real)}, above the mint price")); score += 2
+            elif floor and floor > top * 1.2 and not real:
+                bad.append((7, T(f"κάποιος ζητάει {money(floor)}, αλλά {'είδα ' + many(len(paid_now), 'πώληση', 'πωλήσεις') if paid_now else 'δεν είδα πωλήσεις'}. Μην το υπολογίζεις", f"someone asks {money(floor)}, but I see {many(len(paid_now), 'sale', 'sales') if paid_now else 'no sales'}. Do not count on it")))
         who = (c.get("owner") or "").lower()
         old = self.past(who, slug)
         alive = [x for x in old if x[2] >= 10]
         if old and not alive:
-            bad.append(T(f"οι προηγούμενες συλλογές του δεν πουλάνε, {many(sum(x[2] for x in old), 'πώληση', 'πωλήσεις')} σε 30 μέρες στις {len(old)} τελευταίες", f"their earlier collections do not sell, {many(sum(x[2] for x in old), 'sale', 'sales')} in 30 days over the last {len(old)}")); score -= 2
+            bad.append((8, T(f"οι προηγούμενες συλλογές του δεν πουλάνε, {many(sum(x[2] for x in old), 'πώληση', 'πωλήσεις')} σε 30 μέρες στις {len(old)} τελευταίες", f"their earlier collections do not sell, {many(sum(x[2] for x in old), 'sale', 'sales')} in 30 days over the last {len(old)}"))); score -= 2
         elif old:
             good.append(T(f"{len(alive)} από τις {len(old)} τελευταίες συλλογές του πουλάνε ακόμη", f"{len(alive)} of their last {len(old)} collections still sell")); score += 2 if len(alive) * 2 >= len(old) else 1
         fee = sum(float(f.get("fee") or 0) for f in c.get("fees") or []) / 100
         if fee >= .08:
-            bad.append(T(f"υψηλά fees όταν πουλήσεις, {fee:.1%}", f"high fees when you sell, {fee:.1%}")); score -= 1
+            bad.append((6, T(f"υψηλά fees όταν πουλήσεις, {fee:.1%}", f"high fees when you sell, {fee:.1%}"))); score -= 1
         if not c.get("twitter_username"):
-            bad.append(T("δεν δηλώνει X", "no X account listed")); score -= 1
+            bad.append((6, T("δεν δηλώνει X", "no X account listed"))); score -= 1
         took, given = self.minters(slug)
         if given:
-            bad.append(self.sent_line(given)); score -= 2
+            score -= 2
         if took:
             good.append(T(f"έκαναν mint {many(took, 'trader', 'traders')} σου", f"{many(took, 'trader', 'traders')} I follow minted")); score += min(took, 2)
         who, facts, plus, minus, extra = self.dev(slug, who)
-        good, bad, score = good + plus, bad + minus, score + extra
+        good, bad, score = good + plus, sorted(bad + [(7, x) for x in minus], key=lambda x: -x[0]), score + extra
 
         yes, wait, no = T("👍 αξίζει να το δεις", "👍 worth a look"), T("👀 περίμενε να δεις τιμή μετά το mint", "👀 wait and see the price after the mint"), T("✋ άσ' το", "✋ skip")
         head = []
@@ -1853,30 +1921,33 @@ class Bot:
             head.append(T("🆓 Δωρεάν φάση: ", "🆓 Free phase: ") + (T("αξίζει αν είσαι στη λίστα, ρισκάρεις μόνο gas", "worth it if you can, you only risk gas") if score >= 0 else T("αν μπορείς πάρε, αλλά μην περιμένεις πολλά", "take it if you can, but do not expect much")))
         if paid:
             head.append(T("💵 Με πληρωμή: ", "💵 Paid phase: ") + (T("👛 πάνω από το όριό σου", "👛 over my budget") if ask and ask > self.budget else yes if score >= 2 else wait if score >= 0 else no))
-        out = [f"🔎 <b>{coll_link(slug)}</b> ({esc(chain)})"] + [f"<b>{x}</b>" for x in head] + ["", T("<b>📅 Mint</b>, ώρα του bot", "<b>📅 Mint</b>, my time")]
+        out = [f"🔎 <b>{coll_link(slug)}</b> ({esc(chain)})"] + [f"<b>{x}</b>" for x in head]
+        if given:
+            out += [""] + self.gifts(slug, given)
+        if bad:
+            out += ["", T("<b>Πρόσεξε</b>", "<b>Careful</b>")] + ["⚠️ " + x for _, x in bad[:3 if given else 5]]
+        if good:
+            out += ["", T("<b>Καλά</b>", "<b>Good</b>")] + ["✅ " + x for x in good[:3]]
+        out += ["", T("<b>📅 Mint</b>, ώρα του bot", "<b>📅 Mint</b>, my time")]
         for start, _, label, price, most, n in stages:
             out.append(f"• {when(start)}: {esc(label)}, <b>{cost(price)}</b>" + (T(f", έως {most}", f", max {most}") if most else "") + (T(f", {n:,} wallets στη λίστα", f", {n:,} wallets listed") if n else ""))
-        out.append(T(f"Έχουν βγει {done:,}" + (f" από {supply:,}" if supply else ""), f"Minted {done:,}" + (f" of {supply:,}" if supply else "")))
+        gas = ""
         try:
-            gas = self.prices.usd(int(self.chain.rpc(chain, "eth_gasPrice", []), 16) * 150000 / 1e18, coin)
-            out.append(T("Gas: ", "Gas: ") + (T("σχεδόν τίποτα", "almost nothing") if gas < .02 else T(f"γύρω στα {money(gas)} τώρα", f"about {money(gas)} now")))
+            usd = self.prices.usd(int(self.chain.rpc(chain, "eth_gasPrice", []), 16) * 150000 / 1e18, coin)
+            gas = T(" · gas ", " · gas ") + (T("σχεδόν τίποτα", "almost nothing") if usd < .02 else T(f"γύρω στα {money(usd)}", f"about {money(usd)}"))
         except (ApiError, TypeError, ValueError):
             pass
+        out.append(T(f"Έχουν βγει {done:,}" + (f" από {supply:,}" if supply else ""), f"Minted {done:,}" + (f" of {supply:,}" if supply else "")) + gas)
         if lists:
             out.append(T("Αν είσαι σε λίστα δεν το βλέπω, δες το στη σελίδα του OpenSea.", "I cannot see if you are on a list, check the OpenSea page."))
-        if good:
-            out += ["", T("<b>Καλά</b>", "<b>Good</b>")] + ["✅ " + x for x in good]
-        if bad:
-            out += ["", T("<b>Πρόσεξε</b>", "<b>Careful</b>")] + ["⚠️ " + x for x in bad]
         if old:
             out += ["", T("<b>Οι προηγούμενές του σήμερα</b>", "<b>Their earlier ones today</b>")] + [f"• {coll_link(g)}: " + (money(f) if f else T("χωρίς τιμή", "no price")) + ", " + T(many(n, "πώληση", "πωλήσεις") + " σε 30 μέρες", many(n, "sale", "sales") + " in 30 days") for g, f, n in old]
-        out += ["", T("<b>👤 Ποιος το έφτιαξε</b>", "<b>👤 Who made it</b>")] + facts
         x = c.get("twitter_username") or ""
         x = x if re.fullmatch(r"\w{1,15}", x) else ""
-        links = ([f'<a href="https://x.com/{x}">X</a>'] if x else []) + ([f'<a href="{esc(c["project_url"])}">site</a>'] if (c.get("project_url") or "").startswith("https://") else [])
-        out += ["", T("Κοίτα και μόνη σου: ", "Look for yourself: ") + " · ".join(links)] if links else []
-        out += ["", f'🧠 <a href="{esc(self.ask_grok(slug, x, who))}">' + T("Ρώτα το Grok για το X και τον dev", "Ask Grok about their X and the dev") + "</a>"]
-        return "\n".join(out) + T("\n\nΒγαίνει από κανόνες, δεν ξέρω αν θα ανέβει. Εσύ αποφασίζεις.", "\n\nThis comes from fixed rules, I cannot know if it will go up. I decide.")
+        links = [f"👤 {facts[0]}"] if who and facts else []
+        links += ([f'<a href="https://x.com/{x}">X</a>'] if x else []) + ([f'<a href="{esc(c["project_url"])}">site</a>'] if (c.get("project_url") or "").startswith("https://") else [])
+        links.append(f'<a href="{esc(self.ask_grok(slug, x, who))}">' + T("Ρώτα το Grok", "Ask Grok") + "</a>")
+        return "\n".join(out + ["", " · ".join(links), T("Βγαίνει από κανόνες, δεν ξέρω αν θα ανέβει.", "Fixed rules, not a prediction.")])
 
     def ask_grok(self, slug, x, who):
         """X cannot be read by a bot for free. Grok sees it, so the question is handed over ready."""
@@ -1957,7 +2028,8 @@ class Bot:
         cost = self.mint_sample(slug, chain, born) if chain else None
         mint = statistics.mean(cost) if cost else None
 
-        good, bad, score = [], [], 0
+        given = self.minters(slug)[1]
+        good, bad, score = [], [], -2 if given else 0
         if sales is not None and sales >= 20 and age is not None and age <= 2:
             bad.append(T(f"{sales:,.0f} πωλήσεις το 24ωρο, αλλά μόλις βγήκε, η κίνηση μπορεί να σβήσει", f"{sales:,.0f} sales in 24h, but it just launched, this can fade"))
         elif sales is not None and sales >= 20:
@@ -1978,7 +2050,7 @@ class Bot:
             good.append(T(f"η τιμή είναι ήρεμη, {move:+.0%} σε μια μέρα", f"calm price, {move:+.0%} in a day")); score += 1
         if age is not None and age <= 14:
             bad.append(T(f"πολύ νέα συλλογή, {many(age, 'ημέρας', 'ημερών')}", f"very new, {many(age, 'day', 'days')} old")); score -= 1
-        if supply and owners and owners / supply >= .4:
+        if supply and owners and owners / supply >= .4 and not given:
             good.append(T(f"μοιρασμένη σε πολλούς, {owners:,} κάτοχοι", f"well spread, {owners:,} holders")); score += 1
         elif supply and owners and owners / supply < .2:
             bad.append(T(f"την κρατάνε λίγοι, {owners:,} κάτοχοι για {supply:,}", f"few holders, {owners:,} for {supply:,}")); score -= 1
@@ -2003,9 +2075,6 @@ class Bot:
             good.append(T(f"το αγοράζουν {buy} από τους traders σου", f"{buy} of my traders are buying") if buy > 1 else T("το αγοράζει ένας trader σου", "one of my traders is buying")); score += min(buy, 2)
         if sell:
             bad.append(T(f"πουλάνε {sell} από τους traders σου", f"{sell} of my traders are selling") if sell > 1 else T("ένας trader σου πουλάει", "one of my traders is selling")); score -= min(sell, 2)
-        given = self.minters(slug)[1]
-        if given:
-            bad.insert(0, self.sent_line(given)); score -= 2
         who, facts, plus, minus, extra = self.dev(slug, c.get("owner"))
         if mint and supply and not coins:      # with a token the price keeps moving, a total would be wrong
             facts.append(T(f"Το mint μάζεψε το πολύ γύρω στα {money(mint * supply)} (από δείγμα {len(cost)} mints). Δεν βλέπω πόσα πήρε ο dev.",
@@ -2017,7 +2086,7 @@ class Bot:
             head = T("👛 Πιο ακριβό από το όριό σου", "👛 Over my budget")
         else:
             head = T("👍 Αξίζει να το δεις", "👍 Worth a look") if score >= 3 else T("👀 Περίμενε και κοίτα", "👀 Wait and watch") if score >= 1 else T("✋ Άσ' το προς το παρόν", "✋ Skip for now")
-        out = [f"🔎 <b>{coll_link(slug)}</b> ({esc(chain)})", f"<b>{head}</b>", ""]
+        out = [f"🔎 <b>{coll_link(slug)}</b> ({esc(chain)})", f"<b>{head}</b>", ""] + (self.gifts(slug, given) + [""] if given else [])
         if floor:
             out.append(T(f"Το φθηνότερο: {money(floor)}", f"Cheapest: {money(floor)}"))
         out.append(T("Καλύτερη προσφορά: ", "Best offer: ") + (money(bid) if bid else T("καμία", "none")))
