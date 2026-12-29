@@ -2320,6 +2320,9 @@ class Bot:
             n = self.db.q("SELECT COUNT(*) FROM wallets WHERE main=?", (a,))[0][0]
             twins = [x for (x,) in self.db.q("SELECT label FROM wallets WHERE main IS NULL AND address<>? AND COALESCE(grp, address)=? ORDER BY label", (a, self.group(a)))]
             out.append(f'• {self.who(a, l)}' + (" +" + many(n, "wallet", "wallets") if n else "") + (T(" 🔗 ίδιος με ", " 🔗 same as ") + ", ".join(esc(x) for x in twins) if twins else "") + f"\n<code>{a}</code>")
+            for w, name in self.db.q("SELECT address, label FROM wallets WHERE main=? ORDER BY label, address", (a,)):
+                shown = name if name != l else w[:6] + "…" + w[-4:]
+                out.append(f'   ↳ <a href="https://opensea.io/{w}">{esc(shown)}</a>')
         return (T("👥 <b>Αυτούς βλέπω</b>\nΓράψε /last και το όνομα για τις κινήσεις του.\n\n", "👥 <b>Who I follow</b>\n\n") if out else "") + "\n".join(out) or T("Κανέναν ακόμη.", "Nobody yet.")
 
     def pick(self, arg):
