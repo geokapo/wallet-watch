@@ -23,6 +23,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 API = "https://api.opensea.io/api/v2"
 ADDR = re.compile(r"^0x[0-9a-f]{40}$")
 ZERO = "0x" + "0" * 40
+TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"     # ERC-721
+SINGLE = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62"       # ERC-1155
+BATCH = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb"
+ENTRY = {"0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789", "0x0000000071727de22e5e9d8baf0edac6f37da032",   # ERC-4337: one transaction, many people
+         "0x4337084d9e255ff0702461cf8895ce9e3b5ff108"}
 log = logging.getLogger("watch")
 LANG = ["en"]
 
@@ -288,7 +293,7 @@ class Chain:
 
     def __init__(self):
         self.s = requests.Session()
-        self.kinds = {}
+        self.kinds, self.gave = {}, {}
 
     def rpc(self, chain, method, params):
         """The answer, or ApiError. A contract that refuses a question gives None."""
@@ -343,6 +348,31 @@ class Chain:
         """Coins sent with a transaction, None if not found."""
         t = self.rpc(chain, "eth_getTransactionByHash", [tx])
         return int(t.get("value") or "0x0", 16) / 1e18 if isinstance(t, dict) else None
+
+    def giver(self, chain, tx, contract, people):
+        """Who is behind a mint: (how, by the creator?, how many wallets got one in the same transaction).
+        how is 'own' if the trader sent it, 'gift' if someone else gave it to them, '' if it cannot be told."""
+        key = (chain, tx, contract)
+        if key not in self.gave:
+            t = self.rpc(chain, "eth_getTransactionReceipt", [tx])
+            if not isinstance(t, dict):
+                return "", False, 0
+            got = set()
+            for x in t.get("logs") or []:
+                top = [str(k).lower() for k in x.get("topics") or []]
+                at = {TRANSFER: 1, SINGLE: 2, BATCH: 2}.get(top[0] if top else "")
+                if at and len(top) == 4 and (x.get("address") or "").lower() == contract and not int(top[at], 16):
+                    got.add("0x" + top[at + 1][-40:])
+            sender = (t.get("from") or "").lower()
+            owner = self.ask(chain, contract, "0x8da5cb5b")          # owner()
+            if len(self.gave) > 2000:
+                self.gave.clear()
+            self.gave[key] = sender, bool(owner) and "0x" + owner[26:66].lower() == sender, len(got), (t.get("to") or "").lower() in ENTRY
+        sender, dev, many_, bundled = self.gave[key]
+        if sender in people:
+            return "own", False, many_
+        # Another sender alone proves nothing: mints from another chain and smart wallets look like that too.
+        return "gift" if dev or (many_ >= 3 and not bundled) else "", dev, many_
 
     def token(self, chain, address):
         """The busiest market of a token, from DEX Screener. None if it does not trade."""
@@ -676,13 +706,14 @@ class Bot:
             self.db.save(list(fresh.values()))
         else:
             groups, hush, listed = defaultdict(list), [], set()
+            self.judge([e for e in fresh.values() if e["ts"] >= now - STALE])
             family = {a for (a,) in self.db.q("SELECT address FROM wallets WHERE COALESCE(grp, address)="
                                               "(SELECT COALESCE(grp, address) FROM wallets WHERE address=?)", (wallet,))}
             for e in sorted(fresh.values(), key=lambda e: e["ts"]):
                 again = e["kind"] == "list" and (e["token"] in listed or self.db.q(
                     "SELECT 1 FROM events WHERE address=? AND chain=? AND token=? AND kind='list' AND ts>?",
-                    (wallet, e["chain"], e["token"], now - WINDOW))) or e["kind"] == "mint" and self.db.q(     # a long mint: told once
-                    "SELECT 1 FROM events WHERE address=? AND chain=? AND slug=? AND kind='mint' AND ts>?", (wallet, e["chain"], e["slug"], now - 1800))
+                    (wallet, e["chain"], e["token"], now - WINDOW))) or e["kind"] in ("mint", "gift") and self.db.q(     # a long mint: told once
+                    "SELECT 1 FROM events WHERE address=? AND chain=? AND slug=? AND kind=? AND ts>?", (wallet, e["chain"], e["slug"], e["kind"], now - 1800))
                 if e["kind"] == "list":
                     listed.add(e["token"])
                 # No alert: old, second listing of the same NFT, transfer to their own other wallet.
@@ -698,6 +729,34 @@ class Bot:
         if self.db.q("SELECT 1 FROM wallets WHERE address=?", (wallet,)):
             self.db.q("INSERT OR REPLACE INTO cursors VALUES(?,?,?)", (wallet, chain, now))
 
+    def family(self, wallet):
+        return {a for (a,) in self.db.q("SELECT address FROM wallets WHERE COALESCE(grp, address)="
+                                        "(SELECT COALESCE(grp, address) FROM wallets WHERE address=?)", (wallet,))} | {wallet}
+
+    def judge(self, evs, most=6):
+        """Marks each mint: did the trader make it, or did someone send it to them? A gift gets its own kind."""
+        seen = set()
+        for e in evs:
+            if e["kind"] != "mint" or not e["tx"] or (e["tx"] not in seen and len(seen) >= most):
+                continue
+            seen.add(e["tx"])
+            try:
+                e["how"], e["dev"], e["wide"] = self.chain.giver(e["chain"], e["tx"], e["token"].split("/")[0], self.family(e["address"]))
+            except ApiError as x:
+                log.warning("who paid %s: %s", e["tx"], x)
+                continue
+            if e["how"] == "gift":
+                e["kind"] = "gift"
+        return evs
+
+    def rejudge(self, slug):
+        """Mints of a collection that were stored before anyone looked who paid."""
+        cols = ("id", "address", "kind", "chain", "token", "tx")
+        rows = [dict(zip(cols, x)) for x in self.db.q("SELECT id, address, kind, chain, token, tx FROM events WHERE kind='mint' AND slug=? ORDER BY ts DESC LIMIT 20", (slug,))]
+        for e in self.judge(rows, 10):
+            if e["kind"] == "gift":
+                self.db.q("UPDATE events SET kind='gift' WHERE id=?", (e["id"],))
+
     def alert(self, label, chain, kind, slug, evs):
         low, high = None, False
         if kind == "list":
@@ -709,11 +768,25 @@ class Bot:
         wallet, n = evs[0]["address"], sum(e["qty"] for e in evs)
         known = all(e["usd"] is not None for e in evs)
         total = sum(e["usd"] for e in evs) if known else None
-        verb = {"buy": T("αγόρασε", "bought"), "sell": T("πούλησε", "sold"), "mint": T("πήρε (mint ή δώρο)", "minted or got"),
+        own = kind == "mint" and all(e.get("how") == "own" for e in evs)
+        verb = {"buy": T("αγόρασε", "bought"), "sell": T("πούλησε", "sold"), "mint": T("έκανε mint", "minted") if own else T("πήρε (mint ή δώρο)", "minted or got"),
+                "gift": T("ΔΕΝ το αγόρασε, του έστειλαν", "did NOT buy, was sent"),
                 "send": T("έστειλε σε άλλο wallet", "moved to another wallet"), "list": T("έβαλε προς πώληση", "listed for sale")}[kind]
-        icon = {"buy": "🟢", "sell": "🔴", "mint": "🎁", "send": "📤", "list": "🏷"}[kind]
+        icon = {"buy": "🟢", "sell": "🔴", "mint": "✨", "gift": "🎁", "send": "📤", "list": "🏷"}[kind]
         lines = [f"{icon} {self.who(wallet, label)} <b>{verb}</b> {n}× {coll_link(slug)}", f"{esc(chain)} · {ago(evs[-1]['ts'])}"]
-        if kind not in ("mint", "send") and known:
+        if kind == "gift":
+            wide, dev = max(e.get("wide") or 0 for e in evs), any(e.get("dev") for e in evs)
+            lines.append((T("Το έστειλε ο creator της συλλογής", "Sent by the collection's creator") if dev else T("Το έστειλε κάποιος άλλος", "Sent by someone else"))
+                         + (T(f", σε {wide} wallets μαζί.", f", to {wide} wallets at once.") if wide > 1 else "."))
+            got = self.people(chain, slug, "gift", wallet)
+            if got > 1:
+                lines.append(T(f"Το ίδιο έγινε με {got} από τους traders σου.", f"Same for {got} of my traders."))
+            lines.append(T("⚠️ Μην το μετρήσεις για αγορά. Έτσι μια συλλογή μπορεί να δείχνει πιο δημοφιλής απ' ό,τι είναι.",
+                           "⚠️ This is not a buy. It can make a collection look more popular than it is."))
+        elif kind == "mint" and not own and any(e.get("how") == "" for e in evs):
+            lines.append(T("Δεν φαίνεται ποιος το πλήρωσε: μπορεί να είναι δώρο, ή δικό του mint από άλλη αλυσίδα.",
+                           "Cannot tell who paid: a gift, or their own mint from another chain."))
+        if kind not in ("mint", "gift", "send") and known:
             each = T(" το ένα", " each") if n > 1 else ""
             lines.append({"buy": T("Πλήρωσε", "Paid"), "sell": T("Το έδωσε", "Sold for"), "list": T("Ζητάει", "Asking")}[kind]
                          + f": {money(total / n)}{each}")
@@ -753,7 +826,7 @@ class Bot:
                 amount = money(abs(gain))
                 lines.append(T(f"📈 Κέρδισε {amount} από όταν το αγόρασε", f"📈 Made {amount} since buying") if gain >= 0 else
                              T(f"📉 Έχασε {amount} από όταν το αγόρασε", f"📉 Lost {amount} since buying"))
-        loud = sweep
+        loud = sweep or (kind == "gift" and self.db.setting(f"gift|{chain}|{slug}") is None)      # rings once per collection
         if kind == "list" and n >= SWEEP and not high:
             loud = True
             lines.insert(0, T(f"⚠️ <b>Ίσως φεύγει από τη συλλογή:</b> έβαλε {n} μαζί προς πώληση", f"⚠️ <b>May be getting out:</b> listed {n} at once"))
@@ -771,14 +844,16 @@ class Bot:
             lines += self.advice(wallet, chain, slug, total / n if known and total else None, fl, sales, info,
                                  agree[1] if agree else self.people(chain, slug, "buy", wallet), sweep)
         mine = self.db.q("SELECT n FROM mine WHERE slug=?", (slug,))
-        if mine and kind != "mint":
+        if mine and kind not in ("mint", "gift"):
             # Advice only when many people or many items are leaving, not for a single one.
             leaving = (kind == "list" and n >= SWEEP and not high) or (kind == "sell" and self.people(chain, slug, "sell", wallet) >= 2)
             lines += ["", T(f"📌 {OWNER}, έχεις κι εσύ {mine[0][0]}.", f"📌 {OWNER}, you hold {mine[0][0]} too.") + (
                 T(" <b>Φεύγουν, κοίτα αν θέλεις να πουλήσεις.</b>", " <b>They are leaving, check if you want to sell.</b>") if leaving else "")]
             loud = loud or leaving or kind == "sell"
         ok = self.tg.send("\n".join(lines), silent=not loud and (
-            kind == "mint" or self.db.setting("sound", "signals") != "all"))
+            kind in ("mint", "gift") or self.db.setting("sound", "signals") != "all"))
+        if ok and kind == "gift":
+            self.db.set(f"gift|{chain}|{slug}", 1)
         if ok and kind == "buy" and fl:
             self.note(chain, slug, wallet, label, fl, info.get("fee", 0))
         if ok and agree:
@@ -1657,6 +1732,11 @@ class Bot:
         evs = [e for e in evs if (e.get("nft") or {}).get("collection") == slug]
         bought = [(self.prices.usd(*payment(e)), int(e.get("quantity") or 1)) for e in evs if e.get("event_type") == "sale" and (e.get("buyer") or "").lower() == address]
         minted = [e for e in evs if is_mint(e) and (e.get("to_address") or address).lower() == address]
+        ours = self.judge([x for x in (parse(e, address, chain, self.prices) for e in minted) if x and x["kind"] == "mint"], 5)
+        gifts = {(x["tx"], x["token"]) for x in ours if x["kind"] == "gift"}
+        given = sum(x["qty"] for x in ours if x["kind"] == "gift")
+        if gifts:
+            minted = [e for e in minted if (lambda x: not x or (x["tx"], x["token"]) not in gifts)(parse(e, address, chain, self.prices))]
         out = ""
         if bought and all(u is not None for u, _ in bought):
             n = sum(q for _, q in bought)
@@ -1666,6 +1746,8 @@ class Bot:
             n, cost = sum(int(e.get("quantity") or 1) for e in minted), self.mint_cost(minted, chain, 10)
             each = "" if not cost or not any(cost) else T(" γύρω στα ", " at about ") + money(statistics.mean(cost))
             out += T(f", έκανε mint {n}{each}", f", minted {n}{each}")
+        if given:
+            out += T(f", του έστειλαν {given} (δεν το αγόρασε)", f", was sent {given} (not a buy)")
         return out
 
     def past(self, who, slug):
@@ -1747,7 +1829,12 @@ class Bot:
             bad.append(T(f"υψηλά fees όταν πουλήσεις, {fee:.1%}", f"high fees when you sell, {fee:.1%}")); score -= 1
         if not c.get("twitter_username"):
             bad.append(T("δεν δηλώνει X", "no X account listed")); score -= 1
-        took = self.db.q("SELECT COUNT(DISTINCT COALESCE(w.grp, w.address)) FROM events e JOIN wallets w ON w.address=e.address WHERE e.kind='mint' AND e.slug=?", (slug,))[0][0]
+        self.rejudge(slug)
+        took, given = (self.db.q("SELECT COUNT(DISTINCT COALESCE(w.grp, w.address)) FROM events e JOIN wallets w ON w.address=e.address WHERE e.kind=? AND e.slug=?", (k, slug))[0][0]
+                       for k in ("mint", "gift"))
+        if given:
+            bad.append(T(f"έστειλαν NFT σε {many(given, 'trader', 'traders')} σου χωρίς να το αγοράσουν, οι owners δεν δείχνουν ζήτηση",
+                         f"{many(given, 'trader', 'traders')} I follow were sent one without buying, the owner count is not demand")); score -= 2
         if took:
             good.append(T(f"έκαναν mint {many(took, 'trader', 'traders')} σου", f"{many(took, 'trader', 'traders')} I follow minted")); score += min(took, 2)
         who, facts, plus, minus, extra = self.dev(slug, who)
@@ -2195,8 +2282,11 @@ class Bot:
                 for ev in evs:
                     e = parse(ev, w, ev.get("chain") or chain or "ethereum", self.prices)
                     if e and since <= e["ts"] <= until:
+                        if found.get(e["id"], {}).get("kind") == "gift":      # already looked at
+                            e["kind"] = "gift"
                         found[e["id"]] = e
         evs = sorted(found.values(), key=lambda e: e["ts"])
+        self.judge(evs[::-1], 8)
         sold = {(e["chain"], e["token"], e["tx"]) for e in evs if e["kind"] == "sell"}
         gone = {(e["chain"], e["token"]): e["ts"] for e in evs if e["kind"] == "sell"}
         asks = {(e["chain"], e["token"]): e["id"] for e in evs if e["kind"] == "list"}
@@ -2226,7 +2316,8 @@ class Bot:
         packs = defaultdict(list)
         for e in evs:
             packs[(e["kind"], e["chain"], e["slug"])].append(e)
-        verb = {"buy": T("🟢 <b>Αγόρασε</b>", "🟢 <b>Bought</b>"), "sell": T("🔴 <b>Πούλησε</b>", "🔴 <b>Sold</b>"), "mint": T("🎁 <b>Πήρε (mint ή δώρο)</b>", "🎁 <b>Minted or got</b>"),
+        verb = {"buy": T("🟢 <b>Αγόρασε</b>", "🟢 <b>Bought</b>"), "sell": T("🔴 <b>Πούλησε</b>", "🔴 <b>Sold</b>"), "mint": T("✨ <b>Πήρε (mint ή δώρο)</b>", "✨ <b>Minted or got</b>"),
+                "gift": T("🎁 <b>Του έστειλαν, δεν το αγόρασε</b>", "🎁 <b>Was sent, not bought</b>"),
                 "list": T("🏷 <b>Έβαλε προς πώληση</b>", "🏷 <b>Listed</b>"), "send": T("📤 <b>Έστειλε σε άλλο wallet</b>", "📤 <b>Moved to another wallet</b>")}
         order = sorted(packs.items(), key=lambda p: (p[0][0] not in ("buy", "sell"), -p[1][-1]["ts"]))
         for (kind, chain, slug), pack in order[:15]:
@@ -2285,11 +2376,11 @@ class Bot:
         if not hit:
             return T("Δεν είναι στη λίστα.", "Not on the list.")
         rows = self.db.q("SELECT kind, slug, name, usd, ts FROM events WHERE address IN "
-                         "(SELECT address FROM wallets WHERE COALESCE(grp, address)=?) AND kind IN ('buy','sell','mint') "
+                         "(SELECT address FROM wallets WHERE COALESCE(grp, address)=?) AND kind IN ('buy','sell','mint','gift') "
                          "ORDER BY ts DESC LIMIT 12", (self.group(hit[0]),))
-        icon = {"buy": "🟢", "sell": "🔴", "mint": "🎁"}
+        icon = {"buy": "🟢", "sell": "🔴", "mint": "✨", "gift": "🎁"}
         return f"<b>{esc(hit[1])}</b>\n" + ("\n".join(
-            f"{icon[k]} {time.strftime('%d/%m %H:%M', time.localtime(t))} {coll_link(s)} {esc(n)} {'' if k == 'mint' else money(u)}"
+            f"{icon[k]} {time.strftime('%d/%m %H:%M', time.localtime(t))} {coll_link(s)} {esc(n)} {'' if k in ('mint', 'gift') else money(u)}"
             for k, s, n, u, t in rows) or T("Καμία κίνηση από τότε που τον βλέπω (και 3 μέρες πριν).", "No activity since I started watching (and 3 days before)."))
 
     def c_find(self, arg):
