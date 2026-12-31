@@ -30,6 +30,9 @@ DROP = "0xe90cf9cc0a552cf52ea6ff74ece0f1c8ae8cc9ad630d3181f55ac43ca076b7d6"     
 ENTRY = {"0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789", "0x0000000071727de22e5e9d8baf0edac6f37da032",   # ERC-4337: one transaction, many people
          "0x4337084d9e255ff0702461cf8895ce9e3b5ff108"}
 log = logging.getLogger("watch")
+USEROP = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f"       # a smart wallet's own part of a shared transaction, with its gas
+SOLD = "0x9d9af8e38d66c62e2c12f0225249fd9d721c54b83f48d9352c97c6cacdcb6f31"         # Seaport OrderFulfilled: who got which part of the price
+DEPOT = "0x4cd00e387622c35bddb9b4c962c136462338bc31"      # Relay takes the money here when OpenSea pays from another chain
 LANG = ["en"]
 
 
@@ -350,6 +353,73 @@ class Chain:
         t = self.rpc(chain, "eth_getTransactionByHash", [tx])
         return int(t.get("value") or "0x0", 16) / 1e18 if isinstance(t, dict) else None
 
+    def bill(self, chain, tx, mine):
+        """What a transaction of yours cost: gas in coins, how many NFTs moved, the part of each price that went to fees.
+        None if the network does not have it yet."""
+        r = self.rpc(chain, "eth_getTransactionReceipt", [tx])
+        if not isinstance(r, dict):
+            return None
+        num, who = lambda x: int(x or "0x0", 16), lambda x: "0x" + x[-40:].lower()
+        gas, own, items, cuts, listed, spent = 0, (r.get("from") or "").lower() in mine, set(), {}, set(), 0
+        if own:
+            gas = num(r.get("gasUsed")) * num(r.get("effectiveGasPrice")) + num(r.get("l1Fee"))
+        for x in r.get("logs") or []:
+            top, data = [str(k).lower() for k in x.get("topics") or []], (x.get("data") or "0x")[2:]
+            words = [int(data[i:i + 64], 16) for i in range(0, len(data) - 63, 64)]
+            if not top:
+                continue
+            if top[0] == USEROP and len(top) == 4 and who(top[2]) in mine and len(words) > 2:
+                if (r.get("from") or "").lower() not in mine:
+                    own, gas = True, gas + (0 if int(top[3], 16) else words[2])      # a paymaster means someone else paid
+            at = {TRANSFER: 1, SINGLE: 2, BATCH: 2}.get(top[0])
+            if at and len(top) == 4 and (who(top[at]) in mine) != (who(top[at + 1]) in mine):
+                items.add((x.get("address") or "").lower() + "/" + str(int(top[3], 16) if at == 1 else words[0] if top[0] == SINGLE and words else data))
+            if top[0] == SOLD and len(top) > 1 and len(words) > 4:
+                try:
+                    a, b = words[2] // 32, words[3] // 32
+                    give = [words[a + 1 + 4 * i:a + 5 + 4 * i] for i in range(words[a])]
+                    take = [words[b + 1 + 5 * i:b + 6 + 5 * i] for i in range(words[b])]
+                    nft = [f"0x{i[1]:040x}/{i[2]}" for i in give + take if i[0] > 1]
+                    if any(i[0] > 1 for i in give):         # a listing: what did not reach the seller is fees
+                        total = sum(i[3] for i in take if i[0] < 2)
+                        fees = total - sum(i[3] for i in take if i[0] < 2 and f"0x{i[4]:040x}" == who(top[1]))
+                        if total:
+                            listed.update(nft)
+                            spent += total if all(i[0] == 0 for i in take) and f"0x{words[1]:040x}" in mine else 0
+                    else:                                   # an offer that was accepted: the fees come out of it
+                        total, fees = sum(i[3] for i in give if i[0] < 2), sum(i[3] for i in take if i[0] < 2)
+                    if total and fees < total:
+                        for i in nft:
+                            cuts[i] = max(cuts.get(i, 0), fees / total)
+                except IndexError:
+                    pass
+        return {"gas": gas / 1e18, "own": own, "items": max(1, len(items)), "cuts": cuts, "listed": listed, "spent": spent / 1e18}
+
+    def block_at(self, chain, ts):
+        """(block near that moment, seconds per block)"""
+        get = lambda n: (lambda b: (int(b["number"], 16), int(b["timestamp"], 16)))(self.rpc(chain, "eth_getBlockByNumber", [n, False]))
+        top, now = get("latest")
+        old, then = get(hex(max(1, top - 5000)))
+        pace = max(.001, (now - then) / max(1, top - old))
+        n = min(top, max(1, int(top - (now - ts) / pace)))
+        n1, t1 = get(hex(n))
+        return min(top, max(1, int(n1 + (ts - t1) / pace))), pace
+
+    def sent_to_bridge(self, chain, ts, mine):
+        """[(amount, currency)] your wallets gave to the bridge on this chain in the 3 minutes before a buy"""
+        n, pace = self.block_at(chain, ts)
+        span = {"fromBlock": hex(max(1, int(n - 180 / pace))), "toBlock": hex(int(n + 15 / pace))}
+        pad, out = lambda a: "0x" + a[2:].rjust(64, "0"), []
+        for x in self.rpc(chain, "eth_getLogs", [{**span, "topics": [TRANSFER, [pad(w) for w in mine], pad(DEPOT)]}]) or []:
+            if len(x.get("topics") or []) == 3:
+                places = self.ask(chain, x["address"], "0x313ce567")        # decimals()
+                out.append((int(x["data"], 16) / 10 ** int(places or "0x12", 16), self.text(chain, x["address"], "0x95d89b41") or ""))
+        for x in self.rpc(chain, "eth_getLogs", [{**span, "address": DEPOT}]) or []:
+            data = (x.get("data") or "0x")[2:]
+            if len(data) == 192 and "0x" + data[24:64].lower() in mine:     # coins: (from, amount, id)
+                out.append((int(data[64:128], 16) / 1e18, self.COIN.get(chain, "ETH")))
+        return out
+
     def giver(self, chain, tx, contract, people):
         """Who is behind a mint: (how, by the creator?, how many wallets got one in the same transaction).
         how is 'own' if the trader sent it, 'gift' if someone else gave it to them, '' if it cannot be told."""
@@ -476,6 +546,7 @@ class Store:
             label TEXT, icon TEXT, floor REAL, fee REAL, d1 REAL, d3 REAL, d7 REAL);
         CREATE TABLE IF NOT EXISTS trades(id TEXT PRIMARY KEY, ts INTEGER, chain TEXT, slug TEXT, token TEXT,
             side TEXT, usd REAL, note INTEGER);
+        CREATE TABLE IF NOT EXISTS costs(id TEXT PRIMARY KEY, gas REAL, cut REAL);
         CREATE TABLE IF NOT EXISTS floors(slug TEXT PRIMARY KEY, usd REAL, ts INTEGER);
         CREATE TABLE IF NOT EXISTS offers(hash TEXT PRIMARY KEY, wallet TEXT, chain TEXT, slug TEXT, item TEXT, usd REAL,
             n INTEGER, ends INTEGER, whole INTEGER, live INTEGER, told INTEGER);
@@ -1211,25 +1282,121 @@ class Bot:
         out += ["", T("Χωρίς gas. Η τιμή δεν είναι σίγουρη πώληση, μπορεί να μη βρεις αγοραστή.", "Gas not included. A listed price is not a guaranteed sale.")]
         return "\n".join(out)
 
+    def bridge_cost(self, chain, ts, price, mine):
+        """OpenSea can pay for an NFT with money you have on another chain. Gives back what that added, None if not found."""
+        found = []
+        for other in self.chain.RPC:
+            if other == chain:
+                continue
+            try:
+                found += [self.prices.usd(n, sym) for n, sym in self.chain.sent_to_bridge(other, ts, mine)]
+            except (ApiError, KeyError, TypeError, ValueError) as e:
+                log.info("bridge on %s: %s", other, e)
+        fits = [p - price for p in found if p and price * .98 <= p <= price * 1.6 + 3]
+        return max(0, min(fits)) if fits else None
+
+    def cost(self, i, chain, slug, token, side, usd, ts):
+        """(gas, fees) in $ for one trade. None if it cannot be told yet."""
+        tx, mine = next((x for x in i.split("|") if re.fullmatch(r"0x[0-9a-fA-F]{64}", x)), ""), set(self.my_addresses())
+        if not tx or chain not in self.chain.RPC:
+            return None
+        b = self.chain.bill(chain, tx, mine)
+        gas = self.prices.usd(b["gas"], self.chain.COIN.get(chain, "ETH")) if b else None
+        if gas is None:
+            return None
+        if side == "buy" and not b["own"] and token in b["listed"]:       # bought for you by a bridge
+            gas = self.bridge_cost(chain, ts, self.prices.usd(b["spent"], self.chain.COIN.get(chain, "ETH")) or (usd or 0) * b["items"], mine)
+            if gas is None:
+                return None
+        cut = 0
+        if side == "sell" and usd:
+            through_token = i.count("|") == 4       # sold as a token, no marketplace in between
+            cut = usd * (b["cuts"][token] if token in b["cuts"] else 0 if through_token else self.all_fees(slug))
+        return gas / b["items"], cut
+
+    def fill_costs(self):
+        """Reads the gas and fees of trades that do not have them yet, a few at a time."""
+        now = int(time.time())
+        rows = self.db.q("SELECT t.id, t.chain, t.slug, t.token, t.side, t.usd, t.ts FROM trades t LEFT JOIN costs c ON c.id=t.id WHERE c.id IS NULL ORDER BY t.ts DESC")
+        left = 6
+        for i, chain, slug, token, side, usd, ts in rows:
+            tries, at = (int(x) for x in (self.db.setting(f"cost|{i}") or "0,0").split(","))
+            if left == 0 or tries >= 5 or now - at < 600 * tries:
+                continue
+            left -= 1
+            self.db.set(f"cost|{i}", f"{tries + 1},{now}")
+            try:
+                got = self.cost(i, chain, slug, token, side, usd, ts)
+                if side == "buy" and self.db.setting(f"fee|{slug}") is None:
+                    self.db.set(f"fee|{slug}", self.all_fees(slug))
+            except ApiError as e:
+                log.warning("cost of %s: %s", slug, e)
+                continue
+            if got:
+                self.db.q("INSERT OR REPLACE INTO costs VALUES(?,?,?)", (i, *got))
+
+    def book(self):
+        """Every trade with its costs, newest first, and {sale: what you had paid for it, gas included}"""
+        rows = self.db.q("SELECT t.id, t.chain, t.slug, t.token, t.side, t.usd, t.ts, t.note, c.gas, c.cut FROM trades t LEFT JOIN costs c ON c.id=t.id ORDER BY t.ts")
+        held, paid = defaultdict(list), {}
+        for i, chain, _, token, side, usd, _, _, gas, _ in rows:
+            if side == "buy":
+                held[(chain, token)].append((i, None if usd is None else usd + (gas or 0)))
+            elif held[(chain, token)]:
+                paid[i] = held[(chain, token)].pop(0)[1]
+        return rows[::-1], paid, {i for h in held.values() for i, _ in h}
+
+    @staticmethod
+    def signed(x):
+        return ("📈 +" if x >= 0 else "📉 -") + money(abs(x))
+
     def my_last(self):
-        return [f"{'🟢' if side == 'buy' else '🔴'} {coll_link(slug)} #{esc(token.split('/')[-1])}: {money(usd)}, {ago(ts)}"
-                for side, slug, token, usd, ts in self.db.q("SELECT side, slug, token, usd, ts FROM trades ORDER BY ts DESC LIMIT 5")]
+        """Your last moves. Many of the same collection within a day are one line."""
+        rows, paid, held = self.book()
+        groups = []
+        for r in rows:
+            g = next((g for g in groups if (g[0][2], g[0][4]) == (r[2], r[4]) and g[0][6] - r[6] < 86400), None)
+            if g:
+                g.append(r)
+            elif len(groups) < 6:
+                groups.append([r])
+        out = []
+        for g in groups:
+            _, _, slug, token, side, _, ts, _, _, _ = g[0]
+            usd, gas, cut = sum(r[5] or 0 for r in g), sum(r[8] or 0 for r in g), sum(r[9] or 0 for r in g)
+            blank = any(r[8] is None for r in g)
+            burnt = "?" if all(r[8] is None for r in g) else money(gas)
+            name = coll_link(slug) + (f" ×{len(g)}" if len(g) > 1 else f" #{esc(token.split('/')[-1])}")
+            wait = T(" (δεν έχω διαβάσει όλα τα fees)", " (some fees not read yet)") if blank else ""
+            if side == "buy":
+                out.append(f"🟢 {name}: <b>{money(usd + gas)}</b> " + (T("πριν τα fees", "before fees") if burnt == "?" else T("με τα fees", "with fees")) + f", {ago(ts)}\n   {money(usd)} + {burnt} gas" + wait)
+                fee = self.db.setting(f"fee|{slug}")
+                if fee is not None and all(r[0] in held and r[5] is not None for r in g):
+                    each = money((usd + gas) / len(g) / (1 - float(fee)))
+                    out[-1] += T(f"\n   Στα ίσα αν πουλήσεις πάνω από {each}" + (" το ένα" if len(g) > 1 else ""), f"\n   Break even above {each}" + (" each" if len(g) > 1 else ""))
+            else:
+                net = usd - cut - gas
+                out.append(f"🔴 {name}: " + T("πήρες", "you got") + f" <b>{money(net)}</b>, {ago(ts)}\n   {money(usd)} - {'?' if burnt == '?' else money(cut)} fees - {burnt} gas" + wait)
+                if all(paid.get(r[0]) is not None and r[5] is not None for r in g):
+                    was = sum(paid[r[0]] for r in g)
+                    out[-1] += "\n   " + T("Είχες δώσει", "You had paid") + f" {money(was)}: <b>{self.signed(net - was)}</b>"
+        return out
 
     def my_result(self):
-        held, gain, done, wins, noted, buys = defaultdict(list), 0.0, 0, 0, 0, 0
-        for chain, token, side, usd, n in self.db.q("SELECT chain, token, side, usd, note FROM trades ORDER BY ts"):
-            if side == "buy":
-                held[(chain, token)].append(usd)
-                buys, noted = buys + 1, noted + (n is not None)
-            elif held[(chain, token)]:
-                paid = held[(chain, token)].pop(0)
-                if paid is not None and usd is not None:
-                    gain, done, wins = gain + usd - paid, done + 1, wins + (usd > paid)
+        rows, paid, _ = self.book()
+        buys = [r for r in rows if r[4] == "buy"]
         if not buys:
             return [T("Καμία αγορά σου από τότε που ξεκίνησα. Θα τις βλέπω μόνος μου.", "No buys since I started. I will spot them on my own.")]
-        out = [T(many(buys, "αγορά", "αγορές") + f", {'η' if noted == 1 else 'οι'} {noted} αφού σου είχα γράψει για τη συλλογή", many(buys, "buy", "buys") + f", {noted} after a call from me")]
-        if done:
-            out.append(T(f"Πούλησες {done}, τα {wins} με κέρδος. Σύνολο", f"Sold {done}, {wins} in profit. Total") + f" {'+' if gain >= 0 else '-'}{money(abs(gain))}" + T(" πριν τα fees", " before fees"))
+        noted, spent = sum(r[7] is not None for r in buys), sum((r[5] or 0) + (r[8] or 0) for r in buys)
+        out = [T(many(len(buys), "αγορά", "αγορές") + f", {money(spent)} με τα fees, {'η' if noted == 1 else 'οι'} {noted} αφού σου είχα γράψει για τη συλλογή",
+                 many(len(buys), "buy", "buys") + f", {money(spent)} with fees, {noted} after a call from me")]
+        gains = [r[5] - (r[9] or 0) - (r[8] or 0) - paid[r[0]] for r in rows if r[5] is not None and paid.get(r[0]) is not None]
+        if gains:
+            wins, gain = sum(g > 0 for g in gains), sum(gains)
+            out.append(T(f"Πούλησες {len(gains)}, τα {wins} με κέρδος. Σύνολο", f"Sold {len(gains)}, {wins} in profit. Total") + f" {self.signed(gain)}" + T(" μετά τα fees", " after fees"))
+        blank = sum(r[8] is None for r in rows)
+        if blank:
+            out.append(T(f"Σε {blank} κινήσεις δεν ξέρω ακόμη τα fees, οπότε το σύνολο θα αλλάξει λίγο.", f"I do not have the fees of {blank} trades yet, so the total will change a little."))
         return out
 
     def digest(self):
@@ -1469,6 +1636,7 @@ class Bot:
                 if not self.paused() and self.db.setting("me", ME):
                     self.refresh_mine()
                     self.scan_mine()
+                    self.fill_costs()
                     self.scan_offers()
                     self.watch_buys()
                     self.watch_best()
@@ -1646,26 +1814,42 @@ class Bot:
                  + f"{esc(e['name'])}, {coll_link(slug)}", f"{esc(chain)} · {ago(e['ts'])} · {money(e['usd'])}"]
         if buy and ev.get("order_hash") and self.db.q("SELECT 1 FROM offers WHERE hash=?", (ev["order_hash"],)):
             lines.append(T("🤝 Δέχτηκαν το offer σου.", "🤝 Your offer was accepted."))
+        try:
+            bill = self.cost(e["id"], chain, slug, e["token"], e["kind"], e["usd"], e["ts"])
+        except ApiError as err:
+            log.warning("cost %s: %s", slug, err)
+            bill = None
+        gas, cut = bill or (0, 0)
+        if bill and buy and e["usd"] is not None:
+            lines.append(f"{money(e['usd'])} + {money(gas)} gas = " + T(f"<b>{money(e['usd'] + gas)}</b> σου κόστισε", f"<b>{money(e['usd'] + gas)}</b> in total"))
+        elif bill and e["usd"] is not None:
+            lines.append(f"{money(e['usd'])} - {money(cut)} fees - {money(gas)} gas = " + T(f"<b>{money(e['usd'] - cut - gas)}</b> στην τσέπη", f"<b>{money(e['usd'] - cut - gas)}</b> in your pocket"))
+        else:
+            lines.append(T("Τα fees δεν τα βρήκα ακόμη, θα μπουν στο My NFTs.", "Fees not found yet, they will show in My NFTs."))
         if buy and e["usd"]:
             try:
                 fee, (bid, _) = self.all_fees(slug), self.sea.best_offer(slug, self.prices)
                 if bid:
                     lines.append(T(f"Αν το πουλούσες αμέσως στην καλύτερη προσφορά ({money(bid)}), θα έπαιρνες {money(bid * (1 - fee))}.",
                                    f"Selling right now to the best offer ({money(bid)}) would give you {money(bid * (1 - fee))}."))
-                lines.append(T(f"Βγαίνεις στα ίσα πάνω από <b>{money(e['usd'] / (1 - fee))}</b> ({fee:.1%} fees). Θα σου χτυπήσω όταν το φτάσει.",
-                               f"You break even above <b>{money(e['usd'] / (1 - fee))}</b> ({fee:.1%} fees). I will ping you when it gets there."))
+                self.db.set(f"fee|{slug}", fee)
+                even = money((e["usd"] + gas) / (1 - fee))
+                lines.append(T(f"Βγαίνεις στα ίσα πάνω από <b>{even}</b> ({fee:.1%} fees). Θα σου χτυπήσω όταν το φτάσει.",
+                               f"You break even above <b>{even}</b> ({fee:.1%} fees). I will ping you when it gets there."))
             except ApiError as err:
                 log.warning("buy info %s: %s", slug, err)
         elif not buy and e["usd"]:
-            paid = self.db.q("SELECT usd FROM trades WHERE chain=? AND token=? AND side='buy' AND ts<=? ORDER BY ts DESC LIMIT 1", (chain, e["token"], e["ts"]))
+            paid = self.db.q("SELECT t.usd + COALESCE(c.gas, 0) FROM trades t LEFT JOIN costs c ON c.id=t.id WHERE t.chain=? AND t.token=? AND t.side='buy' AND t.ts<=? ORDER BY t.ts DESC LIMIT 1", (chain, e["token"], e["ts"]))
             if paid and paid[0][0]:
-                gain = e["usd"] - paid[0][0]
-                lines.append(T("Το είχες πάρει", "You had paid") + f" {money(paid[0][0])}: {'📈 +' if gain >= 0 else '📉 -'}{money(abs(gain))}" + T(" πριν τα fees", " before fees"))
+                lines.append(T("Σου είχε κοστίσει", "It had cost you") + f" {money(paid[0][0])}: <b>{self.signed(e['usd'] - cut - gas - paid[0][0])}</b>"
+                             + (T(" μετά τα fees", " after fees") if bill else T(" πριν τα fees", " before fees")))
         if n:
             lines.append(T(f"Όταν το πήρε ο {esc(n[0][2])}, σου είχα γράψει {n[0][1]}", f"When {esc(n[0][2])} bought it, I said {n[0][1]}"))
         if not self.tg.send("\n".join(lines)):
             return False
         self.db.q("INSERT OR IGNORE INTO trades VALUES(?,?,?,?,?,?,?,?)", (e["id"], e["ts"], chain, slug, e["token"], e["kind"], e["usd"], n[0][0] if n else None))
+        if bill:
+            self.db.q("INSERT OR REPLACE INTO costs VALUES(?,?,?)", (e["id"], *bill))
         if e["ts"] > float(self.db.setting("mine_at", 0)):
             if buy:         # shows at once in "My NFTs" too
                 self.db.q("INSERT OR IGNORE INTO mine VALUES(?,0)", (slug,))
@@ -1680,7 +1864,7 @@ class Bot:
     def watch_buys(self):
         """Pings once when a buy of yours breaks even, at the listing price and at the best offer."""
         now = int(time.time())
-        rows = self.db.q("SELECT b.slug, b.token, b.usd, b.id FROM trades b WHERE b.side='buy' AND b.usd>0 AND b.ts>? AND NOT EXISTS "
+        rows = self.db.q("SELECT b.slug, b.token, b.usd + COALESCE((SELECT gas FROM costs WHERE id=b.id), 0), b.id FROM trades b WHERE b.side='buy' AND b.usd>0 AND b.ts>? AND NOT EXISTS "
                          "(SELECT 1 FROM trades s WHERE s.side='sell' AND s.chain=b.chain AND s.token=b.token AND s.ts>=b.ts)", (now - 60 * 86400,))
         due = [g for g in dict.fromkeys(r[0] for r in rows) if now - int(self.db.setting(f"goal|{g}", 0)) > 1800][:2]
         for slug in due:

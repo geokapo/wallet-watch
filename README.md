@@ -10,6 +10,7 @@ A Telegram bot that watches NFT traders on OpenSea and tells you what they buy a
 - Checks a collection or a mint before you buy: send it the OpenSea link
 - Spots fake buys, when a creator sends NFTs to known wallets
 - Watches your own NFTs and offers
+- Shows what each buy cost with gas, and what you won or lost after fees when you sell
 - Buttons instead of commands, in English or Greek
 
 It only reads public data. It has no private keys and cannot buy, sell or move anything.
