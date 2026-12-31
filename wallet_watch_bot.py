@@ -265,7 +265,7 @@ class Prices:
     """USD prices from CoinGecko, no key. Unknown token = None, never a guess."""
 
     def __init__(self):
-        self.data, self.at = {}, 0
+        self.data, self.at, self.days = {}, 0, {}
 
     def usd(self, amount, symbol):
         sym = (symbol or "").upper()
@@ -287,6 +287,25 @@ class Prices:
                 log.warning("CoinGecko: %s", type(e).__name__)
         p = self.data.get(COINS[sym])
         return amount * p if p else None
+
+
+    def usd_then(self, amount, symbol, ts):
+        """The same with the price of that day, None if CoinGecko does not give it."""
+        sym = (symbol or "").upper()
+        if amount is None or sym not in STABLE and sym not in COINS:
+            return None
+        if sym in STABLE or not amount:
+            return amount
+        key = COINS[sym], time.strftime("%d-%m-%Y", time.gmtime(ts))
+        if key not in self.days:
+            try:
+                r = requests.get(f"https://api.coingecko.com/api/v3/coins/{key[0]}/history", timeout=15, params={"date": key[1], "localization": "false"})
+                r.raise_for_status()
+                self.days[key] = float(r.json()["market_data"]["current_price"]["usd"])
+            except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+                log.info("CoinGecko %s: %s", key[1], type(e).__name__)
+                return None
+        return amount * self.days[key]
 
 
 class Chain:
@@ -548,6 +567,8 @@ class Store:
         CREATE TABLE IF NOT EXISTS trades(id TEXT PRIMARY KEY, ts INTEGER, chain TEXT, slug TEXT, token TEXT,
             side TEXT, usd REAL, note INTEGER);
         CREATE TABLE IF NOT EXISTS costs(id TEXT PRIMARY KEY, gas REAL, cut REAL);
+        CREATE TABLE IF NOT EXISTS past(id TEXT PRIMARY KEY, ts INTEGER, chain TEXT, slug TEXT, token TEXT, amount REAL, symbol TEXT,
+            tx TEXT, usd REAL, gas REAL, tries INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS prices(slug TEXT PRIMARY KEY, low REAL, bid REAL, ts INTEGER);
         CREATE TABLE IF NOT EXISTS floors(slug TEXT PRIMARY KEY, usd REAL, ts INTEGER);
         CREATE TABLE IF NOT EXISTS offers(hash TEXT PRIMARY KEY, wallet TEXT, chain TEXT, slug TEXT, item TEXT, usd REAL,
@@ -749,6 +770,7 @@ def find_flippers(events, prices, budget, min_flips=3):
 
 class Bot:
     def __init__(self, sea, tg, store, prices):
+        self.past_at = 0
         self.bills = {}         # transactions already read
         self.sea, self.tg, self.db, self.prices = sea, tg, store, prices
         self.chain = Chain()
@@ -1145,7 +1167,7 @@ class Bot:
         up, hours = usd > old, round(secs / 3600)
         time_ = T("την τελευταία ώρα" if hours < 2 else f"σε {hours} ώρες", "in the last hour" if hours < 2 else f"in {hours}h")
         known, cost = self.positions().get(slug, (0, 0))
-        paid = T("Έδωσες: δεν ξέρω, το πήρες πριν ξεκινήσω", "Paid: unknown, you got it before I started") if not known else (
+        paid = T("Έδωσες: δεν το βρίσκω στο OpenSea", "Paid: not found on OpenSea") if not known else (
             T("Έδωσες: ", "Paid: ") + money(cost / known) + (T(" το ένα με τα fees", " each with fees") if known > 1 else T(" με τα fees", " with fees")) + (T(f" (για {known} από τα {n})", f" (for {known} of {n})") if known < n else ""))
         lines = [("📈 " if up else "📉 ") + f"<b>{coll_link(slug)} {usd / old - 1:+.0%}</b> {time_}", paid,
                  T("Πριν: ", "Before: ") + money(old), T("Τώρα: ", "Now: ") + f"<b>{money(usd)}</b>", T(f"Έχεις {n}.", f"You hold {n}.")]
@@ -1354,6 +1376,57 @@ class Bot:
             if got:
                 self.db.q("INSERT OR REPLACE INTO costs VALUES(?,?,?)", (i, *got))
 
+    def read_past(self):
+        """Once: what you bought before this bot started and have not sold, from your OpenSea history."""
+        mine = self.my_addresses()
+        if self.db.setting("past") or not mine or self.db.setting("one_call") is None or time.time() < float(self.db.setting("past_at", 0)):
+            return
+        self.db.set("past_at", int(time.time() + 1800))         # if it fails, again in half an hour
+        known, held, found = {i for (i,) in self.db.q("SELECT id FROM trades")}, defaultdict(list), {}
+        for w in mine:
+            for c in [""] if self.db.setting("one_call") == "1" else MY_CHAINS:
+                try:
+                    evs, _ = self.sea.events(f"/events/accounts/{w}", ([("chain", c)] if c else []) + [("event_type", "sale"), ("limit", 200)], pages=25)
+                except ApiError as e:
+                    if e.status not in (400, 404):
+                        raise
+                    continue
+                for ev in evs:
+                    e = parse(ev, w, ev.get("chain") or c or "ethereum", self.prices)
+                    if e and e["kind"] in ("buy", "sell") and e["id"] not in known:
+                        found[e["id"]] = e
+        for e in sorted(found.values(), key=lambda e: e["ts"]):
+            if e["kind"] == "buy":
+                held[(e["chain"], e["token"])].append(e)
+            elif held[(e["chain"], e["token"])]:
+                held[(e["chain"], e["token"])].pop(0)
+        for e in (e for h in held.values() for e in h):
+            self.db.q("INSERT OR IGNORE INTO past(id, ts, chain, slug, token, amount, symbol, tx) VALUES(?,?,?,?,?,?,?,?)",
+                      (e["id"], e["ts"], e["chain"], e["slug"], e["token"], e["amount"], e["symbol"], e["tx"]))
+        self.db.set("past", 1)
+
+    def fill_past(self):
+        """Puts a dollar price on one old buy at a time, the collections worth most first."""
+        r = self.db.q("SELECT p.id, p.ts, p.chain, p.slug, p.amount, p.symbol, p.tx, p.tries FROM past p JOIN mine m ON m.slug=p.slug LEFT JOIN floors f ON f.slug=p.slug "
+                      "WHERE p.usd IS NULL AND p.tries<4 ORDER BY p.tries, COALESCE(f.usd, 0)*m.n DESC LIMIT 1")
+        if not r or time.time() - self.past_at < 15:
+            return
+        self.past_at = time.time()
+        i, ts, chain, _, amount, sym, tx, tries = r[0]
+        self.db.q("UPDATE past SET tries=? WHERE id=?", (tries + 1, i))
+        usd, gas = self.prices.usd_then(amount, sym, ts), 0
+        if usd is None:
+            return
+        try:
+            b = self.chain.bill(chain, tx, set(self.my_addresses())) if chain in self.chain.RPC else None
+            gas = (self.prices.usd_then(b["gas"], self.chain.COIN.get(chain, "ETH"), ts) or 0) / b["items"] if b else 0
+        except ApiError as e:
+            log.info("old gas on %s: %s", chain, e)
+        self.db.q("UPDATE past SET usd=?, gas=? WHERE id=?", (usd, gas, i))
+
+    def old_buys(self):
+        return self.db.q("SELECT id, chain, slug, token, 'buy', usd, ts, NULL, gas, NULL FROM past WHERE usd IS NOT NULL ORDER BY ts")
+
     def price(self, slug, fresh=1800):
         """(cheapest price, best offer, fees) in $, read again only if older than `fresh` seconds"""
         r = self.db.q("SELECT low, bid, ts FROM prices WHERE slug=?", (slug,))
@@ -1370,6 +1443,7 @@ class Bot:
     def positions(self):
         """{collection: (how many you hold with a known cost, what they cost with gas)}"""
         rows, _, held = self.book()
+        rows = rows + self.old_buys()[::-1]
         have, out = dict(self.db.q("SELECT slug, n FROM mine")), {}
         for r in rows:
             if r[0] in held and r[5] is not None and have.get(r[2]):
@@ -1465,6 +1539,8 @@ class Bot:
         """Every trade with its costs, newest first, and {sale: what you had paid for it, gas included}"""
         rows = self.db.q("SELECT t.id, t.chain, t.slug, t.token, t.side, t.usd, t.ts, t.note, c.gas, c.cut FROM trades t LEFT JOIN costs c ON c.id=t.id ORDER BY t.ts")
         held, paid = defaultdict(list), {}
+        for i, chain, _, token, _, usd, _, _, gas, _ in self.old_buys():
+            held[(chain, token)].append((i, usd + (gas or 0)))
         for i, chain, _, token, side, usd, _, _, gas, _ in rows:
             if side == "buy":
                 held[(chain, token)].append((i, None if usd is None else usd + (gas or 0)))
@@ -1763,6 +1839,8 @@ class Bot:
                     self.refresh_mine()
                     self.scan_mine()
                     self.fill_costs()
+                    self.read_past()
+                    self.fill_past()
                     self.scan_offers()
                     self.watch_buys()
                     self.watch_best()
@@ -1982,7 +2060,7 @@ class Bot:
                 log.warning("buy info %s: %s", slug, err)
         elif not buy and usd:
             was = [self.db.q("SELECT t.usd + COALESCE(c.gas, 0) FROM trades t LEFT JOIN costs c ON c.id=t.id WHERE t.chain=? AND t.token=? AND t.side='buy' AND t.ts<=? ORDER BY t.ts DESC LIMIT 1",
-                             (chain, x["token"], x["ts"])) for x in es]
+                             (chain, x["token"], x["ts"])) or self.db.q("SELECT usd + COALESCE(gas, 0) FROM past WHERE chain=? AND token=? AND usd IS NOT NULL ORDER BY ts DESC LIMIT 1", (chain, x["token"])) for x in es]
             if all(x and x[0][0] is not None for x in was):
                 paid = sum(x[0][0] for x in was)
                 lines.append(T("Σου είχε κοστίσει", "It had cost you") + f" {money(paid)}: <b>{self.signed(usd - cut - gas - paid)}</b>"
