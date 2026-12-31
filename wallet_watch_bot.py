@@ -45,6 +45,7 @@ def T(el, en):
 MAIN = [[("/did", "🕵️ Τι έκανε;", "🕵️ What did they do?")],
         [("/worth", "🔎 Αξίζει;", "🔎 Worth it?"), ("/offers", "🤝 Τα offers μου", "🤝 My offers")],
         [("/advice", "🔥 Τι αγοράζουν τώρα", "🔥 What they buy now"), ("/me", "🙋 Τα δικά μου", "🙋 My NFTs")],
+        [("/today", "📅 Σήμερα", "📅 Today"), ("/moves", "👀 Κινήσεις στα δικά μου", "👀 Moves on mine")],
         [("/list", "👥 Ποιους βλέπω", "👥 Who I follow"), ("/notes", "📝 Πήγε καλά;", "📝 Track record")],
         [("/explain", "❓ Τι σημαίνουν", "❓ What it means"), ("/settings", "⚙️ Ρυθμίσεις", "⚙️ Settings")]]
 SETTINGS = [[("/add", "➕ Πρόσθεσε trader", "➕ Add trader"), ("/remove", "➖ Βγάλε trader", "➖ Remove trader")],
@@ -547,6 +548,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS trades(id TEXT PRIMARY KEY, ts INTEGER, chain TEXT, slug TEXT, token TEXT,
             side TEXT, usd REAL, note INTEGER);
         CREATE TABLE IF NOT EXISTS costs(id TEXT PRIMARY KEY, gas REAL, cut REAL);
+        CREATE TABLE IF NOT EXISTS prices(slug TEXT PRIMARY KEY, low REAL, bid REAL, ts INTEGER);
         CREATE TABLE IF NOT EXISTS floors(slug TEXT PRIMARY KEY, usd REAL, ts INTEGER);
         CREATE TABLE IF NOT EXISTS offers(hash TEXT PRIMARY KEY, wallet TEXT, chain TEXT, slug TEXT, item TEXT, usd REAL,
             n INTEGER, ends INTEGER, whole INTEGER, live INTEGER, told INTEGER);
@@ -747,6 +749,7 @@ def find_flippers(events, prices, budget, min_flips=3):
 
 class Bot:
     def __init__(self, sea, tg, store, prices):
+        self.bills = {}         # transactions already read
         self.sea, self.tg, self.db, self.prices = sea, tg, store, prices
         self.chain = Chain()
         self.fails, self.warned, self.last_ok, self.errors, self.symbols = 0, False, 0, [], {}
@@ -1141,9 +1144,16 @@ class Bot:
     def tell_move(self, slug, n, old, usd, secs):
         up, hours = usd > old, round(secs / 3600)
         time_ = T("την τελευταία ώρα" if hours < 2 else f"σε {hours} ώρες", "in the last hour" if hours < 2 else f"in {hours}h")
-        return self.tg.send(("📈 " if up else "📉 ") + T(f"<b>{OWNER}, κουνήθηκε κάτι δικό σου</b>", f"<b>{OWNER}, something you hold moved</b>") + f"\n{coll_link(slug)}: "
-                            + f"{money(old)} → {money(usd)} ({usd / old - 1:+.0%} {time_})\n" + T(f"Έχεις {n}.", f"You hold {n}.") + " "
-                            + (T("Δες αν θέλεις να πουλήσεις.", "Check if you want to sell.") if up else T("Δες τι έγινε πριν αποφασίσεις.", "See what happened before deciding.")))
+        known, cost = self.positions().get(slug, (0, 0))
+        paid = T("Έδωσες: δεν ξέρω, το πήρες πριν ξεκινήσω", "Paid: unknown, you got it before I started") if not known else (
+            T("Έδωσες: ", "Paid: ") + money(cost / known) + (T(" το ένα με τα fees", " each with fees") if known > 1 else T(" με τα fees", " with fees")) + (T(f" (για {known} από τα {n})", f" (for {known} of {n})") if known < n else ""))
+        lines = [("📈 " if up else "📉 ") + f"<b>{coll_link(slug)} {usd / old - 1:+.0%}</b> {time_}", paid,
+                 T("Πριν: ", "Before: ") + money(old), T("Τώρα: ", "Now: ") + f"<b>{money(usd)}</b>", T(f"Έχεις {n}.", f"You hold {n}.")]
+        try:
+            lines += self.if_sold(slug, known or n, cost if known else None, 60)
+        except ApiError as e:
+            log.warning("move %s: %s", slug, e)
+        return self.tg.send("\n".join(lines))
 
     def watch_best(self):
         """The things you hold that are worth something: price every 10 minutes, and a second look before it pings."""
@@ -1300,12 +1310,21 @@ class Bot:
         tx, mine = next((x for x in i.split("|") if re.fullmatch(r"0x[0-9a-fA-F]{64}", x)), ""), set(self.my_addresses())
         if not tx or chain not in self.chain.RPC:
             return None
-        b = self.chain.bill(chain, tx, mine)
+        if (chain, tx) not in self.bills:
+            if len(self.bills) > 50:
+                self.bills.clear()
+            got = self.chain.bill(chain, tx, mine)
+            if not got:
+                return None
+            self.bills[(chain, tx)] = got
+        b = self.bills[(chain, tx)]
         gas = self.prices.usd(b["gas"], self.chain.COIN.get(chain, "ETH")) if b else None
         if gas is None:
             return None
         if side == "buy" and not b["own"] and token in b["listed"]:       # bought for you by a bridge
-            gas = self.bridge_cost(chain, ts, self.prices.usd(b["spent"], self.chain.COIN.get(chain, "ETH")) or (usd or 0) * b["items"], mine)
+            if b.get("bridge") is None:
+                b["bridge"] = self.bridge_cost(chain, ts, self.prices.usd(b["spent"], self.chain.COIN.get(chain, "ETH")) or (usd or 0) * b["items"], mine)
+            gas = b["bridge"]
             if gas is None:
                 return None
         cut = 0
@@ -1334,6 +1353,113 @@ class Bot:
                 continue
             if got:
                 self.db.q("INSERT OR REPLACE INTO costs VALUES(?,?,?)", (i, *got))
+
+    def price(self, slug, fresh=1800):
+        """(cheapest price, best offer, fees) in $, read again only if older than `fresh` seconds"""
+        r = self.db.q("SELECT low, bid, ts FROM prices WHERE slug=?", (slug,))
+        if self.db.setting(f"fee|{slug}") is None:
+            self.db.set(f"fee|{slug}", self.all_fees(slug))
+        fee = float(self.db.setting(f"fee|{slug}"))
+        if r and time.time() - r[0][2] < fresh:
+            return r[0][0], r[0][1], fee
+        floor, sym, _ = self.sea.stats(slug)
+        low, bid = self.prices.usd(floor, sym) if floor else None, self.sea.best_offer(slug, self.prices)[0]
+        self.db.q("INSERT OR REPLACE INTO prices VALUES(?,?,?,?)", (slug, low, bid, int(time.time())))
+        return low, bid, fee
+
+    def positions(self):
+        """{collection: (how many you hold with a known cost, what they cost with gas)}"""
+        rows, _, held = self.book()
+        have, out = dict(self.db.q("SELECT slug, n FROM mine")), {}
+        for r in rows:
+            if r[0] in held and r[5] is not None and have.get(r[2]):
+                n, paid = out.get(r[2], (0, 0))
+                if n < have[r[2]]:
+                    out[r[2]] = n + 1, paid + r[5] + (r[8] or 0)
+        return out
+
+    def if_sold(self, slug, n, paid=None, fresh=1800):
+        """What you would get now, after fees: lines for the best offer and for the cheapest price"""
+        low, bid, fee = self.price(slug, fresh)
+        out = []
+        for usd, name in ((bid, T("Καλύτερη προσφορά", "Best offer")), (low, T("Φθηνότερο προς πώληση", "Cheapest on sale"))):
+            if usd:
+                net = usd * (1 - fee)
+                out.append(f"{name} {money(usd)}: " + T("παίρνεις", "you get") + f" {money(net)}" + (T(" το ένα", " each") if n > 1 else "") + (f", {self.signed(net * n - paid)}" if paid is not None else ""))
+        return out if bid else [T("Καμία προσφορά τώρα.", "No offers right now.")] + out
+
+    def c_today(self, _):
+        """What you bought and sold today, and where everything stands right now."""
+        if not self.my_addresses():
+            return self.c_me("")
+        try:
+            self.scan_mine(now_please=True)
+            self.fill_costs()
+        except ApiError as e:
+            log.warning("today: %s", e)
+        rows, paid, _ = self.book()
+        d = datetime.now()
+        since = int(datetime(d.year, d.month, d.day).timestamp())
+        day, pos = [r for r in rows if r[6] >= since], self.positions()
+        out = [T("📅 <b>Σήμερα</b>", "📅 <b>Today</b>")]
+        for side in ("buy", "sell"):
+            by = defaultdict(list)
+            for r in day:
+                if r[4] == side:
+                    by[r[2]].append(r)
+            if not by:
+                out.append(T("Δεν αγόρασες τίποτα.", "You bought nothing.") if side == "buy" else T("Δεν πούλησες τίποτα.", "You sold nothing."))
+                continue
+            total = gain = 0
+            lines = []
+            for slug, rs in by.items():
+                usd, gas, fees = (sum(r[k] or 0 for r in rs) for k in (5, 8, 9))
+                net = usd + gas if side == "buy" else usd - fees - gas
+                total += net
+                lines.append(f"{'🟢' if side == 'buy' else '🔴'} {coll_link(slug)} ×{len(rs)}: {money(net)}" + (T(" (λείπουν fees)", " (some fees missing)") if any(r[8] is None for r in rs) else ""))
+                if side == "sell":
+                    if all(paid.get(r[0]) is not None for r in rs):
+                        won = net - sum(paid[r[0]] for r in rs)
+                        gain += won
+                        lines[-1] += f", {self.signed(won)}"
+                    else:
+                        lines[-1] += T(", δεν ξέρω τι είχες δώσει", ", cost unknown")
+            out += lines + [T(f"<b>Έδωσες {money(total)}</b> με τα fees", f"<b>You spent {money(total)}</b> with fees") if side == "buy" else
+                            T(f"<b>Πήρες {money(total)}</b> μετά τα fees", f"<b>You got {money(total)}</b> after fees") + f", {self.signed(gain)}"]
+        now, sums, none, old = [], [0, 0, 0], 0, 0
+        for slug, (n, cost) in sorted(pos.items(), key=lambda x: -x[1][1])[:15]:
+            try:
+                low, bid, fee = self.price(slug, 600 if any(r[2] == slug for r in day) else 3600)
+            except ApiError as e:
+                log.warning("today %s: %s", slug, e)
+                old += 1
+                continue
+            sums[0], none = sums[0] + cost, none + (not bid)
+            sums[1] += (bid or 0) * (1 - fee) * n
+            sums[2] += (low or 0) * (1 - fee) * n
+            if any(r[2] == slug and r[4] == "buy" for r in day):
+                now += ["", f"<b>{esc(slug)}</b> ×{n}, " + T("έδωσες", "you paid") + f" {money(cost)}"] + ["   " + x for x in self.if_sold(slug, n, cost, 3600)]
+        if now:
+            out += ["", T("<b>Αν πουλούσες τώρα τα σημερινά</b>", "<b>If you sold today's buys now</b>")] + now[1:]
+        if sums[0]:
+            out += ["", T(f"<b>Όλα όσα έχεις και ξέρω τι έδωσες</b> ({money(sums[0])})", f"<b>Everything you hold that I know the cost of</b> ({money(sums[0])})"),
+                    T("Στις καλύτερες προσφορές", "At the best offers") + f": {money(sums[1])}, {self.signed(sums[1] - sums[0])}" + (T(f" ({none} χωρίς προσφορά)", f" ({none} with no offer)") if none else ""),
+                    T("Στις φθηνότερες τιμές", "At the cheapest prices") + f": {money(sums[2])}, {self.signed(sums[2] - sums[0])}",
+                    "", T("Οι προσφορές είναι λεφτά που παίρνεις αμέσως, αλλά μία προσφορά μπορεί να μην καλύπτει όλα σου τα NFT. Στη φθηνότερη τιμή θέλει να βρεθεί αγοραστής.",
+                          "An offer is money you can take now, but one offer may not cover all your NFTs. At the cheapest price you still need a buyer.")]
+        if old:
+            out.append(T(f"Δεν μπόρεσα να διαβάσω τιμή σε {old}.", f"Could not read the price of {old}."))
+        return "\n".join(out)
+
+    def c_moves(self, _):
+        """Everything your traders did in 3 days with collections you hold."""
+        moves = []
+        for slug, chain in self.db.q("SELECT DISTINCT e.slug, e.chain FROM events e JOIN mine m ON m.slug=e.slug "
+                                     "WHERE e.ts>=? AND e.kind IN ('buy','sell')", (int(time.time()) - WINDOW,)):
+            buy, sell = self.people(chain, slug, "buy"), self.people(chain, slug, "sell")
+            moves.append((sell, buy, "\n   ".join([("⚠️ " if sell else "• ") + coll_link(slug)] + self.doers(chain, slug, "sell") + self.doers(chain, slug, "buy"))))
+        return "\n".join([T("👀 <b>Τι κάνουν οι traders σου σε όσα έχεις (3 μέρες)</b>", "👀 <b>What my traders do with what I hold (3 days)</b>")]
+                         + ([t for _, _, t in sorted(moves, reverse=True)[:12]] or [T("Τίποτα.", "Nothing.")]))
 
     def book(self):
         """Every trade with its costs, newest first, and {sale: what you had paid for it, gas included}"""
@@ -1682,13 +1808,19 @@ class Bot:
                 done = self.my_other(evs, w, c, mine)
                 if done is None:
                     return
-                for ev in evs:
-                    chain = ev.get("chain") or c or "ethereum"
-                    if ev.get("transaction") in done:
+                seen, groups = set(), {}
+                for ev in sorted(evs, key=lambda e: e.get("event_type") == "transfer"):       # sales first, their transfers say nothing new
+                    chain, nft = ev.get("chain") or c or "ethereum", ev.get("nft") or {}
+                    item = str(ev.get("transaction")), (nft.get("contract") or "").lower(), str(nft.get("identifier"))
+                    if ev.get("transaction") in done or (ev.get("event_type") == "transfer" and item in seen):
                         continue
                     if ev.get("event_type") == "transfer":
                         ev = self.sale_behind(ev, w, chain, mine)
-                    if ev and not self.my_move(ev, w, chain):
+                    if ev:
+                        seen.add(item)
+                        groups.setdefault((chain, item[0], (ev.get("nft") or {}).get("collection"), (ev.get("buyer") or "").lower() == w), []).append(ev)
+                for (chain, *_), group in sorted(groups.items(), key=lambda g: min(int(e.get("event_timestamp") or 0) for e in g[1])):
+                    if not self.my_move(group, w, chain):
                         return
                 self.db.set(key, now)
 
@@ -1803,58 +1935,71 @@ class Bot:
             self.db.set(key, 1)
         return {**hit, "nft": {**nft, **{k: v for k, v in (hit.get("nft") or {}).items() if v}}} if hit else None
 
-    def my_move(self, ev, w, chain):
-        e = parse(ev, w, chain, self.prices)
-        if not e or e["kind"] not in ("buy", "sell") or self.db.q("SELECT 1 FROM trades WHERE id=?", (e["id"],)):
+    def my_move(self, evs, w, chain):
+        """One message for everything you bought or sold in one transaction."""
+        es = {}
+        for ev in evs:
+            e = parse(ev, w, chain, self.prices)
+            if e and e["kind"] in ("buy", "sell") and not self.db.q("SELECT 1 FROM trades WHERE id=?", (e["id"],)):
+                es[e["id"]] = {**e, "order": ev.get("order_hash")}
+        es = list(es.values())
+        if not es:
             return True
+        e, count = es[0], len(es)
         buy, slug = e["kind"] == "buy", e["slug"]
+        usd = None if any(x["usd"] is None for x in es) else sum(x["usd"] for x in es)
         n = self.db.q("SELECT id, icon, label, ts FROM notes WHERE chain=? AND slug=? AND ts<=? AND ts>? "
                       "ORDER BY ts DESC LIMIT 1", (chain, slug, e["ts"], e["ts"] - 7 * 86400)) if buy else []
+        names = esc(e["name"]) if count == 1 else f"{count}× " + ", ".join("#" + esc(x["token"].split("/")[-1]) for x in es[:8]) + (f" +{count - 8}" if count > 8 else "")
         lines = [("⚡ " if buy else "💸 ") + (T("<b>Αγόρασες</b> ", "<b>You bought</b> ") if buy else T("<b>Πούλησες</b> ", "<b>You sold</b> "))
-                 + f"{esc(e['name'])}, {coll_link(slug)}", f"{esc(chain)} · {ago(e['ts'])} · {money(e['usd'])}"]
-        if buy and ev.get("order_hash") and self.db.q("SELECT 1 FROM offers WHERE hash=?", (ev["order_hash"],)):
+                 + f"{names}, {coll_link(slug)}", f"{esc(chain)} · {ago(e['ts'])} · {money(usd)}"]
+        offer = buy and any(x["order"] and self.db.q("SELECT 1 FROM offers WHERE hash=?", (x["order"],)) for x in es)
+        if offer:
             lines.append(T("🤝 Δέχτηκαν το offer σου.", "🤝 Your offer was accepted."))
         try:
-            bill = self.cost(e["id"], chain, slug, e["token"], e["kind"], e["usd"], e["ts"])
+            bills = [self.cost(x["id"], chain, slug, x["token"], x["kind"], x["usd"], x["ts"]) for x in es]
         except ApiError as err:
             log.warning("cost %s: %s", slug, err)
-            bill = None
-        gas, cut = bill or (0, 0)
-        if bill and buy and e["usd"] is not None:
-            lines.append(f"{money(e['usd'])} + {money(gas)} gas = " + T(f"<b>{money(e['usd'] + gas)}</b> σου κόστισε", f"<b>{money(e['usd'] + gas)}</b> in total"))
-        elif bill and e["usd"] is not None:
-            lines.append(f"{money(e['usd'])} - {money(cut)} fees - {money(gas)} gas = " + T(f"<b>{money(e['usd'] - cut - gas)}</b> στην τσέπη", f"<b>{money(e['usd'] - cut - gas)}</b> in your pocket"))
+            bills = [None] * count
+        known = all(bills)
+        gas, cut = (sum(b[k] for b in bills) if known else 0 for k in (0, 1))
+        each = T(" το ένα", " each") if count > 1 else ""
+        if known and usd is not None:
+            lines.append(f"{money(usd)} + {money(gas)} gas = " + T(f"<b>{money(usd + gas)}</b> σου κόστισε", f"<b>{money(usd + gas)}</b> in total") if buy else
+                         f"{money(usd)} - {money(cut)} fees - {money(gas)} gas = " + T(f"<b>{money(usd - cut - gas)}</b> στην τσέπη", f"<b>{money(usd - cut - gas)}</b> in your pocket"))
         else:
-            lines.append(T("Τα fees δεν τα βρήκα ακόμη, θα μπουν στο My NFTs.", "Fees not found yet, they will show in My NFTs."))
-        if buy and e["usd"]:
+            lines.append(T("Τα fees δεν τα βρήκα ακόμη, θα μπουν στο «Τα δικά μου».", "Fees not found yet, they will show in My NFTs."))
+        if buy and usd:
             try:
-                fee, (bid, _) = self.all_fees(slug), self.sea.best_offer(slug, self.prices)
+                _, bid, fee = self.price(slug, 60)
                 if bid:
-                    lines.append(T(f"Αν το πουλούσες αμέσως στην καλύτερη προσφορά ({money(bid)}), θα έπαιρνες {money(bid * (1 - fee))}.",
-                                   f"Selling right now to the best offer ({money(bid)}) would give you {money(bid * (1 - fee))}."))
-                self.db.set(f"fee|{slug}", fee)
-                even = money((e["usd"] + gas) / (1 - fee))
-                lines.append(T(f"Βγαίνεις στα ίσα πάνω από <b>{even}</b> ({fee:.1%} fees). Θα σου χτυπήσω όταν το φτάσει.",
-                               f"You break even above <b>{even}</b> ({fee:.1%} fees). I will ping you when it gets there."))
+                    lines.append(T(f"Αν πουλούσες αμέσως στην καλύτερη προσφορά ({money(bid)}), θα έπαιρνες {money(bid * (1 - fee))}{each}.",
+                                   f"Selling right now to the best offer ({money(bid)}) would give you {money(bid * (1 - fee))}{each}."))
+                even = money((usd + gas) / count / (1 - fee))
+                lines.append(T(f"Βγαίνεις στα ίσα πάνω από <b>{even}</b>{each} ({fee:.1%} fees). Θα σου χτυπήσω όταν το φτάσει.",
+                               f"You break even above <b>{even}</b>{each} ({fee:.1%} fees). I will ping you when it gets there."))
             except ApiError as err:
                 log.warning("buy info %s: %s", slug, err)
-        elif not buy and e["usd"]:
-            paid = self.db.q("SELECT t.usd + COALESCE(c.gas, 0) FROM trades t LEFT JOIN costs c ON c.id=t.id WHERE t.chain=? AND t.token=? AND t.side='buy' AND t.ts<=? ORDER BY t.ts DESC LIMIT 1", (chain, e["token"], e["ts"]))
-            if paid and paid[0][0]:
-                lines.append(T("Σου είχε κοστίσει", "It had cost you") + f" {money(paid[0][0])}: <b>{self.signed(e['usd'] - cut - gas - paid[0][0])}</b>"
-                             + (T(" μετά τα fees", " after fees") if bill else T(" πριν τα fees", " before fees")))
+        elif not buy and usd:
+            was = [self.db.q("SELECT t.usd + COALESCE(c.gas, 0) FROM trades t LEFT JOIN costs c ON c.id=t.id WHERE t.chain=? AND t.token=? AND t.side='buy' AND t.ts<=? ORDER BY t.ts DESC LIMIT 1",
+                             (chain, x["token"], x["ts"])) for x in es]
+            if all(x and x[0][0] is not None for x in was):
+                paid = sum(x[0][0] for x in was)
+                lines.append(T("Σου είχε κοστίσει", "It had cost you") + f" {money(paid)}: <b>{self.signed(usd - cut - gas - paid)}</b>"
+                             + (T(" μετά τα fees", " after fees") if known else T(" πριν τα fees", " before fees")))
         if n:
             lines.append(T(f"Όταν το πήρε ο {esc(n[0][2])}, σου είχα γράψει {n[0][1]}", f"When {esc(n[0][2])} bought it, I said {n[0][1]}"))
-        if not self.tg.send("\n".join(lines)):
+        if not self.tg.send("\n".join(lines), silent=buy and not offer):
             return False
-        self.db.q("INSERT OR IGNORE INTO trades VALUES(?,?,?,?,?,?,?,?)", (e["id"], e["ts"], chain, slug, e["token"], e["kind"], e["usd"], n[0][0] if n else None))
-        if bill:
-            self.db.q("INSERT OR REPLACE INTO costs VALUES(?,?,?)", (e["id"], *bill))
-        if e["ts"] > float(self.db.setting("mine_at", 0)):
-            if buy:         # shows at once in "My NFTs" too
-                self.db.q("INSERT OR IGNORE INTO mine VALUES(?,0)", (slug,))
-            self.db.q("UPDATE mine SET n=MAX(0, n+?) WHERE slug=?", (e["qty"] if buy else -e["qty"], slug))
-            self.db.q("DELETE FROM mine WHERE n=0")
+        for x, b in zip(es, bills):
+            self.db.q("INSERT OR IGNORE INTO trades VALUES(?,?,?,?,?,?,?,?)", (x["id"], x["ts"], chain, slug, x["token"], x["kind"], x["usd"], n[0][0] if n else None))
+            if b:
+                self.db.q("INSERT OR REPLACE INTO costs VALUES(?,?,?)", (x["id"], *b))
+            if x["ts"] > float(self.db.setting("mine_at", 0)):
+                if buy:         # shows at once in "My NFTs" too
+                    self.db.q("INSERT OR IGNORE INTO mine VALUES(?,0)", (slug,))
+                self.db.q("UPDATE mine SET n=MAX(0, n+?) WHERE slug=?", (x["qty"] if buy else -x["qty"], slug))
+                self.db.q("DELETE FROM mine WHERE n=0")
         return True
 
     def all_fees(self, slug):
@@ -1869,20 +2014,31 @@ class Bot:
         due = [g for g in dict.fromkeys(r[0] for r in rows) if now - int(self.db.setting(f"goal|{g}", 0)) > 1800][:2]
         for slug in due:
             self.db.set(f"goal|{slug}", now)
-            floor, sym, _ = self.sea.stats(slug)
-            fee, (bid, _), low = self.all_fees(slug), self.sea.best_offer(slug, self.prices), self.prices.usd(floor, sym)
-            for g, token, paid, i in rows:
-                for what, price in (("offer", bid), ("floor", low)):
-                    if g != slug or not price or price * (1 - fee) < paid or self.db.setting(f"told|{what}|{i}"):
-                        continue
-                    name = f"{coll_link(slug)} #{esc(token.split('/')[-1])}"
-                    got = money(price * (1 - fee))
-                    text = (T(f"🎯 <b>Στα ίσα!</b> {name}\nΥπάρχει προσφορά {money(price)}: παίρνεις {got}, είχες δώσει {money(paid)}.",
-                              f"🎯 <b>Break even!</b> {name}\nThere is an offer of {money(price)}: you get {got}, you paid {money(paid)}.") if what == "offer" else
-                            T(f"🎯 {name}\nΤο φθηνότερο έφτασε {money(price)}. Αν το πουλήσεις εκεί παίρνεις {got}, είχες δώσει {money(paid)}. Θέλει να βρεθεί αγοραστής.",
-                              f"🎯 {name}\nThe cheapest one reached {money(price)}. Selling there gives you {got}, you paid {money(paid)}. You still need a buyer."))
-                    if self.tg.send(text):
-                        self.db.set(f"told|{what}|{i}", now)
+            low, bid, fee = self.price(slug, 900)
+            own = [(token, paid, i) for g, token, paid, i in rows if g == slug]
+            for what, usd in (("offer", bid), ("floor", low)):
+                net = (usd or 0) * (1 - fee)
+                fine = [r for r in own if net >= r[1]]
+                new = [r for r in fine if not self.db.setting(f"told|{what}|{r[2]}")]
+                # The cheapest price is only what others ask: at most once a day and without sound.
+                if not usd or not new or (what == "floor" and now - int(self.db.setting(f"floor_at|{slug}", 0)) < 86400):
+                    continue
+                n, cost = len(fine), sum(r[1] for r in fine)
+                late = [f"#{esc(r[0].split('/')[-1])}" for r in own if r not in fine]
+                each = T(" το ένα", " each") if n > 1 else ""
+                text = [f"🎯 <b>{coll_link(slug)}</b>: " + (T(f"{n} από τα {len(own)} σου βγήκαν στα ίσα", f"{n} of your {len(own)} are above break even") if len(own) > 1 else T("βγήκε στα ίσα", "above break even")),
+                        (T(f"Υπάρχει προσφορά {money(usd)}: παίρνεις {money(net)}", f"There is an offer of {money(usd)}: you get {money(net)}") if what == "offer" else
+                         T(f"Το φθηνότερο κάνει {money(usd)}: εκεί παίρνεις {money(net)}", f"The cheapest one is {money(usd)}: selling there gives you {money(net)}")) + each,
+                        (f"{n} × {money(net)} = {money(net * n)}, " if n > 1 else "") + T("είχες δώσει", "you paid") + f" {money(cost)}: <b>{self.signed(net * n - cost)}</b>"]
+                if late:
+                    text.append(T("Όχι ακόμη: ", "Not yet: ") + ", ".join(late[:8]) + (f" +{len(late) - 8}" if len(late) > 8 else ""))
+                text.append(T("Θέλει να βρεθεί αγοραστής.", "You still need a buyer.") if what == "floor" else
+                            T("Μία προσφορά μπορεί να μην τα καλύπτει όλα.", "One offer may not cover all of them.") if n > 1 else "")
+                if self.tg.send("\n".join(x for x in text if x), silent=what == "floor"):
+                    for r in new:
+                        self.db.set(f"told|{what}|{r[2]}", now)
+                    if what == "floor":
+                        self.db.set(f"floor_at|{slug}", now)
 
     def slug_of(self, chain, contract):
         key = f"slug|{chain}|{contract}"
@@ -2428,7 +2584,7 @@ class Bot:
         fn = {"/worth": self.c_worth, "/offers": self.c_offers, "/start": self.c_help, "/help": self.c_help, "/menu": self.c_menu, "/settings": self.c_settings, "/lang": self.c_lang,
               "/explain": self.c_explain, "/about": self.c_about, "/list": self.c_list, "/add": self.c_add,
               "/remove": self.c_remove, "/did": self.c_did, "/same": self.c_same, "/split": self.c_split, "/last": self.c_last, "/find": self.c_find, "/budget": self.c_budget,
-              "/advice": lambda _: self.ideas(), "/me": self.c_me, "/rate": self.c_rate, "/sound": self.c_sound, "/status": self.c_status,
+              "/advice": lambda _: self.ideas(), "/me": self.c_me, "/today": self.c_today, "/moves": self.c_moves, "/rate": self.c_rate, "/sound": self.c_sound, "/status": self.c_status,
               "/test": self.c_test, "/check": self.c_check, "/notes": self.c_notes,
               "/pause": self.c_pause, "/resume": self.c_resume}.get(cmd)
         return fn(arg) if fn else T("Πάτα ένα από τα κουμπιά κάτω 👇", "Tap one of the buttons below 👇")
@@ -2456,6 +2612,7 @@ class Bot:
         """Telegram's blue Menu button."""
         rows = [("did", "Τι έκανε ένας trader;", "What did a trader do?"), ("worth", "Αξίζει να το πάρω;", "Is it worth it?"), ("offers", "Τα offers μου", "My offers"),
                 ("advice", "Τι αγοράζουν τώρα", "What they buy now"), ("me", "Τα δικά μου", "My NFTs"),
+                ("today", "Σήμερα και κέρδος τώρα", "Today and profit right now"), ("moves", "Τι κάνουν οι traders σε όσα έχω", "What traders do with what I hold"),
                 ("list", "Ποιους βλέπω", "Who I follow"), ("notes", "Πήγε καλά;", "Track record"),
                 ("explain", "Τι σημαίνουν τα μηνύματα", "What the messages mean"), ("settings", "Ρυθμίσεις", "Settings"),
                 ("check", "Έλεγχος σύνδεσης", "Connection check"), ("about", "Πώς φτιάχτηκε", "How it was made")]
@@ -2859,15 +3016,26 @@ class Bot:
             if len(rows) < kinds:
                 out.append(T(f"(έχω δει τιμές σε {len(rows)} από τις {kinds}, συνεχίζω)", f"(prices for {len(rows)} of {kinds} so far)"))
             out += ["", T("<b>Τα πιο ακριβά σου</b>", "<b>Most valuable</b>")]
-            out += [f"• {coll_link(g)} ×{n}: {money(usd)}" + (T(" το ένα", " each") if n > 1 else "") for g, n, usd in rows[:6] if usd]
-        since, moves = int(time.time()) - WINDOW, []
-        for slug, chain in self.db.q("SELECT DISTINCT e.slug, e.chain FROM events e JOIN mine m ON m.slug=e.slug "
-                                     "WHERE e.ts>=? AND e.kind IN ('buy','sell')", (since,)):
-            buy, sell = self.people(chain, slug, "buy"), self.people(chain, slug, "sell")
-            moves.append((sell, buy, "\n   ".join([("⚠️ " if sell else "• ") + coll_link(slug)]
-                                                   + self.doers(chain, slug, "sell") + self.doers(chain, slug, "buy"))))
-        out += ["", T("<b>Τι κάνουν οι traders σου σε όσα έχεις (3 μέρες)</b>", "<b>What my traders do with what I hold (3 days)</b>")]
-        out += [t for _, _, t in sorted(moves, reverse=True)[:8]] or [T("Τίποτα. Αν κάποιος πουλήσει, θα χτυπήσω.", "Nothing. If one sells, I will ping you.")]
+            pos, was = self.positions(), {g: (u, t) for g, u, t in self.db.q("SELECT slug, usd, ts FROM floors")}
+            for g, n, usd in [r for r in rows[:6] if r[2]]:
+                old, ts = was.get(g) or (None, 0)
+                line = f"• {coll_link(g)} ×{n}: <b>{money(usd)}</b>" + (T(" το ένα", " each") if n > 1 else "")
+                if old and abs(usd / old - 1) >= .01:
+                    line += T(f", πριν {money(old)}", f", was {money(old)}") + f" ({usd / old - 1:+.0%}, {ago(ts)})"
+                known, cost = pos.get(g, (0, 0))
+                line += "\n   " + (T("Έδωσες", "Paid") + f" {money(cost / known)}" + (T(" το ένα", " each") if known > 1 else "") + (T(f" για {known}", f" for {known}") if known < n else "") if known else
+                                   T("Δεν ξέρω τι έδωσες", "Cost unknown"))
+                try:
+                    _, bid, fee = self.price(g, 3600)
+                    line += T(", καλύτερη προσφορά δίνει ", ", best offer gives ") + money(bid * (1 - fee)) if bid else T(", καμία προσφορά", ", no offers")
+                except ApiError as e:
+                    log.warning("offer %s: %s", g, e)
+                out.append(line)
+        gone = self.db.q("SELECT e.slug, COUNT(DISTINCT COALESCE(w.grp, w.address)), MAX(e.ts), e.usd FROM events e JOIN mine m ON m.slug=e.slug JOIN wallets w ON w.address=e.address "
+                         "WHERE e.ts>=? AND e.kind='sell' GROUP BY e.slug ORDER BY 2 DESC, 3 DESC LIMIT 6", (int(time.time()) - WINDOW,))
+        if gone:
+            out += ["", T("<b>Οι traders σου πούλησαν (3 μέρες)</b>", "<b>My traders sold (3 days)</b>")]
+            out += [f"⚠️ {coll_link(g)}: " + T(many(n, "trader", "traders") + f", τελευταία {money(usd)}, {ago(ts)}", many(n, "trader", "traders") + f", last at {money(usd)}, {ago(ts)}") for g, n, ts, usd in gone]
         return "\n".join(out + ["", T("<b>Οι κινήσεις σου</b>", "<b>My trades</b>")] + self.my_last() + self.my_result())
 
     def c_sound(self, arg):
