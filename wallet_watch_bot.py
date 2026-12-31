@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import unicodedata
+import zlib
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -2697,11 +2698,12 @@ class Bot:
         self.tg.call("setMyCommands", commands=[{"command": c, "description": T(el, en)} for c, el, en in rows])
 
     def hello(self):
-        """Once after an upgrade, so the buttons appear."""
-        if self.db.setting("version") != "5":
+        """Once every time the buttons change, so the new ones appear."""
+        menu = str(zlib.crc32(repr((MAIN, SETTINGS)).encode()))
+        if self.db.setting("version") != menu:
             self.menu_commands()
             if self.tg.send(self.c_help(""), kb=self.keyboard()):
-                self.db.set("version", 5)
+                self.db.set("version", menu)
 
     def c_explain(self, _):
         return T("❓ <b>Τι σημαίνουν όσα σου γράφω</b>\n\n"
