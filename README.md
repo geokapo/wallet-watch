@@ -9,6 +9,7 @@ A Telegram bot that watches NFT traders on OpenSea and tells you what they buy a
 - Messages you when a trader you follow buys, sells, lists or mints
 - Checks a collection or a mint before you buy: send it the OpenSea link
 - Spots fake buys, when a creator sends NFTs to known wallets
+- Warns first about new projects: no offers, free mint, creator giveaways, an X account that is brand new or gone
 - Watches your own NFTs and offers
 - Shows what each buy cost with gas, and what you won or lost after fees when you sell
 - A Today button: what you bought and sold, and your profit or loss right now
@@ -17,6 +18,14 @@ A Telegram bot that watches NFT traders on OpenSea and tells you what they buy a
 It only reads public data. It has no private keys and cannot buy, sell or move anything.
 
 <img src="docs/messages.jpg" width="320" alt="Example of the bot's messages">
+
+## The $11 lesson
+
+My bot told me a trader I follow had bought 50 of a new NFT. I bought 10. Two days later the project's X account was gone and the collection had been renamed to "aaaaaaa".
+
+The bot was right about the buy. It just didn't tell me the rest: those 50 cost him $46, under 1% of his wallet. The mint had been free. The project's X was 5 days old with 11 followers.
+
+Now it says all that first, before the price.
 
 ## What you need
 
